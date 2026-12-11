@@ -650,10 +650,30 @@ class ControlPlaneTests(unittest.TestCase):
         cp.process_control(self.daemon, self.cfg, self.ax.system_probes())
         res = self._result(rid)
         self.assertEqual((res["status"], res["error"], res["detail"]), ("failed", "no_image_generated", "I can't draw that."))
+        self.assertTrue(list(downloads.glob("gemini-ref-*")))
+        self.assertEqual(self._delivered(rid)["status"], "failed")
+        self.assertEqual(list(downloads.glob("gemini-ref-*")), [])  # staged refs cleaned after a failure too
         self.ax.image_error = chat_image.ImageJobError("save_panel_not_opened")
         rid = self._image(key="img2")
         cp.process_control(self.daemon, self.cfg, self.ax.system_probes())
         self.assertEqual(self._result(rid)["error"], "gemini_image_failed:save_panel_not_opened")
+
+    def test_image_refs_staged_last_first(self):
+        downloads, ref = self._image_env()
+        refs = []
+        for i in range(3):
+            r = self.root.parent / f"r{i}.png"
+            r.write_bytes(b"x%d" % i)
+            refs.append(str(r))
+        copied = []
+        real = cp.shutil.copyfile
+        with mock.patch.object(cp, "STAGE_GAP_S", 0), \
+                mock.patch.object(cp.shutil, "copyfile", side_effect=lambda a, b: (copied.append(Path(a).name), real(a, b))[1]):
+            self._image(key="order", refs=refs)
+        self.assertEqual(copied, ["r2.png", "r1.png", "r0.png"])
+        token = cp.image_token(None, "order")
+        self.assertEqual(sorted(p.name for p in downloads.glob(f"gemini-ref-{token}-*")),
+                         [f"gemini-ref-{token}-{i}.png" for i in (1, 2, 3)])
 
     def test_image_recovery_after_crash_returns_saved_files_unconfirmed(self):
         downloads, _ = self._image_env()

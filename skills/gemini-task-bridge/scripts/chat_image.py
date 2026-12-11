@@ -1,15 +1,17 @@
 """Chat-mode image generation in Gemini.app, driven only through Accessibility.
 
 Flow (all background, nothing is activated and the clipboard is untouched):
-new chat -> Chat mode -> Attach -> "Create image" -> attach reference files through
-the open panel -> set the prompt -> pick an aspect ratio -> submit -> wait for image
+new chat -> Chat mode -> Attach -> "Create image" -> attach all reference files through
+one open panel (tucked into a screen corner) -> set the prompt -> pick an aspect ratio -> submit -> wait for image
 cards -> card menu "Save image..." -> save panel into Downloads -> caller moves files.
 
 Python 3.9+ standard library only.
 """
 from __future__ import annotations
 
+import ctypes
 from pathlib import Path
+import re
 import time
 from typing import Any, Callable, Iterable
 
@@ -25,8 +27,30 @@ OPEN_TITLES = ("打开", "Open")
 ATTACHMENT_PREVIEW_DESCS = ("Preview attachment", "预览附件")
 CHAT_MODE_ID = "chat-input-mode-ask"
 CARD_PREFIX = "tab_stop_rich_image_card_"
+# A focused card's identifier grows suffixes, e.g. "..._card_0-tab_stop_rich_image_primary_edit-...".
+CARD_ID_RE = re.compile(r"^tab_stop_rich_image_card_(\d+)(?:-|$)")
+# Gemini can finish the text of a reply well before the image card shows up (seen >16 s while the
+# window is covered). Only call a reply "text only" after it has stood still this long.
+TEXT_ONLY_IDLE_S = 60.0
 ASPECTS = ("1:1", "9:16", "3:4", "4:3", "16:9")
 DOWNLOADS = Path.home() / "Downloads"
+
+
+class _CGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+class _MultiSelectRefused(Exception):
+    pass
+
+
+def _cf_array(cf: Any, items: list[int]) -> int:
+    """CFArray of AX elements (caller releases)."""
+    cf.CFArrayCreate.restype = ctypes.c_void_p
+    cf.CFArrayCreate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_long, ctypes.c_void_p]
+    callbacks = ctypes.addressof(ctypes.c_char.in_dll(cf, "kCFTypeArrayCallBacks"))
+    values = (ctypes.c_void_p * len(items))(*items)
+    return cf.CFArrayCreate(None, values, len(items), callbacks)
 
 
 class ImageJobError(Exception):
@@ -55,6 +79,7 @@ class ChatImageDriver:
         self.pid = pid
         self.log = log or (lambda _msg: None)
         self.prompt_head = ""
+        self.prompt_lines: set[str] = set()
 
     # ---------- small AX helpers ----------
     def _s(self, el: int, attr: str) -> str:
@@ -192,6 +217,49 @@ class ChatImageDriver:
         self._release(*els)
         return len(els)
 
+    def _card_indices(self, root: int) -> list[int]:
+        found: set[int] = set()
+
+        def visit(el: int, _r: str) -> bool:
+            m = CARD_ID_RE.match(self._s(el, "AXIdentifier"))
+            if m:
+                found.add(int(m.group(1)))
+            return False
+
+        self._find(root, visit, skip_menubar=True)
+        return sorted(found)
+
+    def _card_index(self, el: int) -> int | None:
+        m = CARD_ID_RE.match(self._s(el, "AXIdentifier"))
+        return int(m.group(1)) if m else None
+
+    def _attachment_names(self, win: int) -> list[str]:
+        """File names of the composer's attachments, in display order (the name is the chip's AXHelp)."""
+        els = self._all(win, lambda el, r: r == "AXButton" and self._s(el, "AXDescription") in ATTACHMENT_PREVIEW_DESCS)
+        try:
+            return [self._s(el, "AXHelp") for el in els]
+        finally:
+            self._release(*els)
+
+    def _attachment_count(self, win: int) -> int:
+        return len(self._attachment_names(win))
+
+    def _clear_composer(self) -> None:
+        """Drop leftover attachments: "New chat" on an empty chat keeps its draft, but leaving
+        for another conversation and coming back to a new chat discards it."""
+        convs = []
+        try:
+            convs = [c.get("title") for c in (self.br.list_conversations(self.pid).get("conversations") or [])]
+        except Exception:
+            pass
+        for title in [t for t in convs if t][:3]:
+            ok, _ = self.br.open_conversation(self.pid, title, timeout_s=5.0)
+            if ok:
+                break
+        if not self.br.press_new_chat(self.pid, timeout_s=4.0):
+            raise ImageJobError("new_chat_failed")
+        time.sleep(0.8)
+
     # ---------- steps ----------
     def start(self) -> None:
         ok, _ = self.br.ensure_main_window_silent(self.pid)
@@ -203,6 +271,15 @@ class ChatImageDriver:
         try:
             win = self._main(app)
             try:
+                left = _wait(lambda: self._attachment_names(win), 1.0)
+                if left:
+                    self.log(f"clearing leftover attachments: {left}")
+                    self._release(win)
+                    win = 0
+                    self._clear_composer()
+                    win = self._main(app)
+                    if self._attachment_names(win):
+                        raise ImageJobError("composer_not_clean", ", ".join(self._attachment_names(win)))
                 mode = _wait(lambda: self._find(win, lambda el, r: self._s(el, "AXIdentifier") == CHAT_MODE_ID), 4)
                 if mode:
                     try:
@@ -215,7 +292,8 @@ class ChatImageDriver:
                     if not _wait(lambda: self._has_image_tool(win), 5):
                         raise ImageJobError("image_tool_not_found")
             finally:
-                self._release(win)
+                if win:
+                    self._release(win)
         finally:
             self._release(app)
 
@@ -248,17 +326,56 @@ class ChatImageDriver:
             self._release(attach)
 
     def attach(self, staged: Path) -> None:
-        """Attach a file that sits directly in ~/Downloads via the open panel."""
+        self.attach_files([staged])
+
+    def attach_refs(self, staged: list[Path]) -> None:
+        """Attach every reference, in the given order, with as few file panels as possible."""
+        want = [f.name for f in staged]
+        if not want:
+            return
+        self.attach_files(staged)
+        have = self._current_attachments()
+        if have == want:
+            return
+        # Multi-selection came in another order (or partly): start clean, one panel per file.
+        self.log(f"attachment order {have} != {want}; attaching one by one")
+        self._clear_composer()
+        self.start()
+        for f in staged:
+            self.attach_files([f])
+        have = self._current_attachments()
+        if have != want:
+            raise ImageJobError("attachment_order_mismatch", f"expected {want}, got {have}")
+
+    def _current_attachments(self) -> list[str]:
         app = self._app()
         try:
             win = self._main(app)
             try:
-                pred = lambda el, r: r == "AXButton" and self._s(el, "AXDescription") in ATTACHMENT_PREVIEW_DESCS
-                before = self._count(win, pred)
+                return self._attachment_names(win)
+            finally:
+                self._release(win)
+        finally:
+            self._release(app)
+
+    def attach_files(self, staged: list[Path]) -> None:
+        """Attach files that sit directly in ~/Downloads through ONE open panel.
+
+        Selecting every file at once means the system file panel shows up once per job
+        instead of once per reference image. Falls back to one panel per file if the
+        multi-selection is refused."""
+        if not staged:
+            return
+        app = self._app()
+        try:
+            win = self._main(app)
+            try:
+                before = self._attachment_count(win)
                 self._choose_attach_item(app, win, FILE_ITEM_TITLES)
-                panel = _wait(lambda: self._window(app, "open-panel"), 8)
+                panel = _wait(lambda: self._window(app, "open-panel"), 8, 0.05)
                 if not panel:
                     raise ImageJobError("file_panel_not_opened")
+                self._tuck(panel)
                 try:
                     side = self._outline(panel, *SIDEBAR_DESCS)
                     if not side:
@@ -268,22 +385,26 @@ class ChatImageDriver:
                             raise ImageJobError("file_panel_downloads_not_found")
                     finally:
                         self._release(side)
+                    names = [f.name for f in staged]
 
                     def pick() -> bool:
                         lv = self._outline(panel, "ListView", "列表视图", "list view")
                         if not lv:
                             return False
                         try:
-                            return self._select_row(lv, staged.name)
+                            return self._select_rows(lv, names)
                         finally:
                             self._release(lv)
 
                     if not _wait(pick, 8, 0.4):
-                        raise ImageJobError("file_panel_file_not_found", staged.name)
+                        if len(staged) > 1:
+                            raise _MultiSelectRefused()
+                        raise ImageJobError("file_panel_file_not_found", staged[0].name)
                     time.sleep(0.4)
                     open_btn = self._find(panel, lambda el, r: r == "AXButton" and (
                         self._s(el, "AXIdentifier") == "OKButton" or self._s(el, "AXTitle") in OPEN_TITLES))
                     if not open_btn or not _wait(lambda: self.br._get_bool(open_btn, "AXEnabled", False), 3):
+                        self._release(open_btn)
                         raise ImageJobError("file_panel_open_disabled")
                     try:
                         self._press(open_btn)
@@ -291,18 +412,79 @@ class ChatImageDriver:
                         self._release(open_btn)
                 finally:
                     self._release(panel)
-                if not _wait(lambda: self._count(win, pred) > before, 20, 0.5):
-                    raise ImageJobError("ref_attach_failed", staged.name)
+                want = before + len(staged)
+                if not _wait(lambda: self._attachment_count(win) >= want, 20 + 5 * len(staged), 0.5):
+                    raise ImageJobError("ref_attach_failed", ", ".join(f.name for f in staged))
             finally:
                 self._release(win)
+        except _MultiSelectRefused:
+            self._cancel_panels(app)
+            _wait(lambda: not self._window_present(app, "open-panel"), 3)
+            self._release(app)
+            app = 0
+            for f in staged:
+                self.attach_files([f])
         except ImageJobError:
             self._cancel_panels(app)
             raise
         finally:
-            self._release(app)
+            if app:
+                self._release(app)
 
-    def submit(self, prompt: str, aspect: str | None, upload_wait: float = 90.0) -> None:
+    def _tuck(self, panel: int) -> None:
+        """Push a file panel into the bottom-left corner. macOS keeps a ~40 pt sliver on screen,
+        but the panel no longer covers the user's work. Not remembered for the next panel."""
+        try:
+            ax = self.br.ax
+            ax.AXValueCreate.restype = ctypes.c_void_p
+            ax.AXValueCreate.argtypes = [ctypes.c_int, ctypes.c_void_p]
+            pt = _CGPoint(-100000.0, 100000.0)
+            val = ax.AXValueCreate(1, ctypes.byref(pt))  # kAXValueCGPointType
+            if val:
+                try:
+                    ax.AXUIElementSetAttributeValue(panel, self.br._attr("AXPosition"), val)
+                finally:
+                    self.br.cf.CFRelease(val)
+        except Exception:
+            pass  # cosmetic only
+
+    def _window_present(self, app: int, ident: str) -> bool:
+        w = self._window(app, ident)
+        self._release(w)
+        return w is not None
+
+    def _select_rows(self, outline: int, names: list[str]) -> bool:
+        """Select exactly the rows whose texts contain each name; True if all were found and selected."""
+        rows = self._rows(outline)
+        try:
+            chosen = []
+            for name in names:
+                hit = next((r for r in rows if name in self._row_texts(r)), None)
+                if hit is None:
+                    return False
+                chosen.append(hit)
+            if len(chosen) == 1:
+                return self.br.ax.AXUIElementSetAttributeValue(chosen[0], self.br._attr("AXSelected"), self.br._k_true) == 0
+            arr = _cf_array(self.br.cf, chosen)
+            try:
+                if self.br.ax.AXUIElementSetAttributeValue(outline, self.br._attr("AXSelectedRows"), arr) != 0:
+                    return False
+            finally:
+                self.br.cf.CFRelease(arr)
+            sel = self.br._copy_attr(outline, "AXSelectedRows")
+            if not sel:
+                return False
+            try:
+                return int(self.br.cf.CFArrayGetCount(sel)) == len(chosen)
+            finally:
+                self.br.cf.CFRelease(sel)
+        finally:
+            self._release(*rows)
+
+    def submit(self, prompt: str, aspect: str | None, upload_wait: float = 90.0,
+               expected_attachments: list[str] | None = None) -> None:
         self.prompt_head = prompt.strip().splitlines()[0][:24]
+        self.prompt_lines = {ln.strip() for ln in prompt.splitlines() if ln.strip()}
         app = self._app()
         try:
             win = self._main(app)
@@ -325,6 +507,13 @@ class ChatImageDriver:
                 send = _wait(lambda: self._find(win, self.br._is_send_button, depth=20), upload_wait, 0.5)
                 if not send:
                     raise ImageJobError("send_button_disabled")
+                if expected_attachments is not None:
+                    have = self._attachment_names(win)
+                    if have != expected_attachments:
+                        # Never send someone else's leftover file along with this job.
+                        self._release(send)
+                        raise ImageJobError("attachment_count_mismatch",
+                                            f"expected {expected_attachments}, composer has {have}")
                 try:
                     self._press(send)
                 finally:
@@ -370,31 +559,36 @@ class ChatImageDriver:
         finally:
             self._release(btn)
 
-    def wait_cards(self, timeout: float) -> tuple[int, str]:
-        """Wait for generation to end. Returns (number of image cards, reply text)."""
+    def wait_cards(self, timeout: float) -> tuple[list[int], str]:
+        """Wait for generation to end. Returns (image card indices, reply text)."""
         app = self._app()
         try:
             win = self._main(app)
             try:
-                is_card = lambda el, r: self._s(el, "AXIdentifier").startswith(CARD_PREFIX)
                 deadline = time.monotonic() + timeout
-                last, stable, idle_no_card = -1, 0, 0
+                last: list[int] = []
+                stable = 0
+                idle_reply, idle_since = None, 0.0
                 while time.monotonic() < deadline:
                     busy = self.br._has_stop_button(win)
-                    n = self._count(win, is_card)
-                    if not busy and n > 0:
-                        stable = stable + 1 if n == last else 0
+                    cards = self._card_indices(win)
+                    if not busy and cards:
+                        stable = stable + 1 if cards == last else 0
                         if stable >= 2:
-                            return n, self.reply_text()
-                    elif not busy and n == 0:
-                        idle_no_card += 1
-                        if idle_no_card >= 8:  # ~16 s idle with no image: Gemini answered in text
-                            return 0, self.reply_text()
+                            return cards, self.reply_text()
+                    elif not busy:
+                        # No image yet. Only give up once Gemini has written a reply and it has
+                        # stood still for TEXT_ONLY_IDLE_S; an empty reply means it is still working.
+                        reply = self.reply_text()
+                        if not reply or reply != idle_reply:
+                            idle_reply, idle_since = reply, time.monotonic()
+                        elif time.monotonic() - idle_since >= TEXT_ONLY_IDLE_S:
+                            return [], reply
                     else:
-                        idle_no_card = 0
-                    last = n
+                        idle_reply = None
+                    last = cards
                     time.sleep(2.0)
-                raise ImageJobError("image_wait_timeout")
+                raise ImageJobError("image_wait_timeout", self.reply_text())
             finally:
                 self._release(win)
         finally:
@@ -412,6 +606,7 @@ class ChatImageDriver:
                 if lines[i].startswith(self.prompt_head):
                     lines = lines[i + 1:]
                     break
+        lines = [ln for ln in lines if ln.strip() not in self.prompt_lines]  # our own message
         return "\n".join(lines)[-2000:]
 
     def save_card(self, index: int, stem: str) -> Path:
@@ -421,7 +616,7 @@ class ChatImageDriver:
         try:
             win = self._main(app)
             try:
-                card = self._find(win, lambda el, r: self._s(el, "AXIdentifier") == f"{CARD_PREFIX}{index}")
+                card = self._find(win, lambda el, r: self._card_index(el) == index, skip_menubar=True)
                 if not card:
                     raise ImageJobError("image_card_not_found", str(index))
                 try:
@@ -443,9 +638,10 @@ class ChatImageDriver:
                     self._release(card)
             finally:
                 self._release(win)
-            panel = _wait(lambda: self._window(app, "save-panel"), 10)
+            panel = _wait(lambda: self._window(app, "save-panel"), 10, 0.05)
             if not panel:
                 raise ImageJobError("save_panel_not_opened")
+            self._tuck(panel)
             try:
                 self._save_location_downloads(app, panel)
                 field = self._find(panel, lambda el, r: self._s(el, "AXIdentifier") == "saveAsNameTextField")
@@ -530,12 +726,15 @@ def run_job(br: Any, pid: int, *, prompt: str, staged_refs: list[Path], aspect: 
     drv = ChatImageDriver(br, pid, log)
     t0 = time.monotonic()
     drv.start()
-    for ref in staged_refs:
-        drv.attach(ref)
-    drv.submit(prompt, aspect)
-    n, reply = drv.wait_cards(wait_s)
+    drv.attach_refs(list(staged_refs))
+    drv.submit(prompt, aspect, expected_attachments=[f.name for f in staged_refs])
+    try:
+        cards, reply = drv.wait_cards(wait_s)
+    except ImageJobError as exc:
+        exc.detail = f"[Gemini chat: {drv.title()}] {exc.detail}".strip()
+        raise
     title = drv.title()
-    if n == 0:
-        raise ImageJobError("no_image_generated", reply)
-    saved = [str(drv.save_card(i, f"{name_prefix}-{i + 1}")) for i in range(n)]
+    if not cards:
+        raise ImageJobError("no_image_generated", f"[Gemini chat: {title}] {reply}".strip())
+    saved = [str(drv.save_card(i, f"{name_prefix}-{n + 1}")) for n, i in enumerate(cards)]
     return {"saved": saved, "chatTitle": title, "reply": reply, "seconds": round(time.monotonic() - t0, 1)}

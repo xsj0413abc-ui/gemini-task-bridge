@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.3.1
+
+Fixes from the first production day of image generation.
+
+- **No more false "no image generated".** Gemini often finishes the text of a reply well before the image card shows up. The bridge gave up after 16 idle seconds and reported `no_image_generated` while the image was still on its way. It now waits until Gemini has written a reply that stays unchanged for 60 seconds, and keeps waiting while nothing has been written. Failures now name the Gemini chat so the image can be found by hand.
+- **Focused image cards are recognized.** A card's identifier gains suffixes (`…_card_0-tab_stop_rich_image_primary_edit-…`) once it has focus; cards are now matched by index.
+- **One file panel per job.** All reference images are selected in a single open panel instead of one panel per image, and the open and save panels are pushed into the bottom-left screen corner as soon as they appear. macOS keeps a thin sliver on screen; the position is not remembered for panels you open yourself.
+- **Reference order is kept and checked.** The panel hands over a multi-selection newest-first, so references are staged last-to-first; the composer's attachment names are then compared with the requested order, falling back to one panel per file if they differ.
+- **Nothing foreign gets sent.** Starting a "new chat" on an empty chat kept a leftover draft attachment. Leftovers are now cleared before each job, and the job refuses to send unless the composer holds exactly its own references, in order.
+
 ## 2.3.0
 
 - **Image generation in chat mode.** New MCP tools `gemini_image_generate` / `gemini_image_wait` and CLI `image generate` / `image request` use Gemini's chat-mode "Create image" tool (Nano Banana). Reference images (up to 6) can be attached for edits and character consistency; aspect ratios 1:1, 9:16, 3:4, 4:3 and 16:9 are supported. The original files, including their C2PA Content Credentials, are saved into the folder you name. Everything runs through Accessibility in the background: Gemini is never activated and the clipboard is not used. Image jobs share the one Gemini window with tasks and only start while no task is running.
