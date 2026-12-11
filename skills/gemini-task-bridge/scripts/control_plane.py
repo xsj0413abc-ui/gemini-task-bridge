@@ -512,6 +512,9 @@ def image_token(scope: str | None, key: str) -> str:
     return hashlib.sha256(f"{scope or ''}|image|{key}".encode()).hexdigest()[:12]
 
 
+STAGE_GAP_S = 1.1  # date-added resolution is one second
+
+
 def submit_image(
     bridge: tb.Bridge, cfg: dict[str, Any], params: dict[str, Any], *,
     via: str, scope: str | None = None, idempotency_key: str | None = None,
@@ -520,11 +523,21 @@ def submit_image(
     key = idempotency_key or uuid.uuid4().hex
     spec = _image_spec({**params, "token": image_token(scope, key)})
     DOWNLOADS.mkdir(parents=True, exist_ok=True)
-    for i, ref in enumerate(spec["refs"]):
-        dst = _staged_ref(spec["token"], i, ref)
-        tmp = dst.with_name("." + dst.name + ".tmp")
-        shutil.copyfile(ref, tmp)
-        os.replace(tmp, dst)
+    # Gemini's file panel hands over a multi-selection newest-first (by date added to the
+    # folder), so stage the LAST reference first and space them out: the panel then yields
+    # them in the order the caller gave. The daemon still checks the order it gets.
+    try:
+        refs = list(enumerate(spec["refs"]))
+        for n, (i, ref) in enumerate(reversed(refs)):
+            if n:
+                time.sleep(STAGE_GAP_S)
+            dst = _staged_ref(spec["token"], i, ref)
+            tmp = dst.with_name("." + dst.name + ".tmp")
+            shutil.copyfile(ref, tmp)
+            os.replace(tmp, dst)
+    except OSError:
+        _cleanup_staged(spec["token"])
+        raise
     try:
         return submit(bridge, cfg, "generate_image", spec, via=via, scope=scope, idempotency_key=key)
     except tb.BridgeError:
@@ -554,6 +567,8 @@ def deliver_image(bridge: tb.Bridge, status: dict[str, Any]) -> dict[str, Any]:
     record = root / "delivered" / f"{status['requestId']}.json"
     with tb.file_lock(root / ".deliver.lock", private=True):
         _cleanup_staged(token)
+        if status.get("status") == "failed":
+            return status
         try:
             files = json.loads(record.read_text(encoding="utf-8"))["files"]
         except (OSError, ValueError, KeyError):
@@ -751,7 +766,10 @@ def process_control(bridge: tb.Bridge, cfg: dict[str, Any], probes: dict[str, An
                 result = list_chats_with_ax(bridge, probes)
         except tb.BridgeError as exc:
             detail = getattr(exc, "detail", "")
-            _finish(root, path, rid, req, "failed", error=str(exc), **({"detail": detail[-2000:]} if detail else {}))
+            extra: dict[str, Any] = {"detail": detail[-2000:]} if detail else {}
+            if req["kind"] == "generate_image" and isinstance(req["params"].get("token"), str):
+                extra["result"] = {"token": req["params"]["token"]}  # lets the caller clean up staged refs
+            _finish(root, path, rid, req, "failed", error=str(exc), **extra)
         else:
             _finish(root, path, rid, req, "ok", result=result)
     _prune(root)
