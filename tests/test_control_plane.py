@@ -565,6 +565,151 @@ class ControlPlaneTests(unittest.TestCase):
         self.daemon.scan()
         self.assertEqual(len(self.ax.injected_prompts), 1)
 
+    # ---------- chat-mode image jobs ----------
+    def _image_env(self):
+        downloads = self.root.parent / "Downloads"
+        downloads.mkdir(exist_ok=True)
+        patch = mock.patch.object(cp, "DOWNLOADS", downloads)
+        patch.start()
+        self.addCleanup(patch.stop)
+        ref = self.root.parent / "ref.png"
+        ref.write_bytes(b"png-bytes")
+        return downloads, ref
+
+    def _image(self, key="img", **params):
+        base = {"prompt": "a cat", "outDir": str(self.root.parent / "out"), "refs": [], "aspect": None,
+                "name": None, "waitSec": 60}
+        base.update(params)
+        return cp.submit_image(self.client, self.cfg, base, via="cli", idempotency_key=key)["requestId"]
+
+    def _delivered(self, rid):
+        return cp.deliver_image(self.client, self._result(rid))
+
+    def test_image_job_waits_for_running_task_then_delivers_files(self):
+        downloads, ref = self._image_env()
+        self._seed_pair("busy")
+        self.daemon.submit_task(pair_id="busy", message="long work", task_id="busy-task")
+        self.daemon.process_inbox(self.cfg, self.ax.system_probes())
+        rid = self._image(refs=[str(ref)], aspect="9:16", name="cover")
+        staged = list(downloads.glob("gemini-ref-*"))
+        self.assertEqual(len(staged), 1)  # the caller staged the reference
+        cp.process_control(self.daemon, self.cfg, self.ax.system_probes())
+        self.assertEqual(self._result(rid)["status"], "pending")
+        self.assertFalse(getattr(self.ax, "image_jobs", []))
+
+        with self.daemon.ledger_tx() as ld:
+            ld["dispatches"]["busy-task"]["status"] = "completed"
+        cp.process_control(self.daemon, self.cfg, self.ax.system_probes())
+        res = self._delivered(rid)
+        self.assertEqual(res["status"], "ok", res)
+        out = self.root.parent / "out" / "cover.jpeg"
+        self.assertEqual(res["files"], [str(out)])
+        self.assertEqual(out.read_bytes(), b"jpeg-0")
+        job = self.ax.image_jobs[0]
+        self.assertEqual((job["prompt"], job["aspect"]), ("a cat", "9:16"))
+        self.assertEqual(job["refs"], [(staged[0].name, b"png-bytes")])
+        self.assertEqual(list(downloads.iterdir()), [])  # staged refs and raw saves cleaned up
+        self.assertEqual(self._delivered(rid)["files"], [str(out)])  # delivery is idempotent
+
+    def test_image_multiple_outputs_never_overwrite(self):
+        self._image_env()
+        out_dir = self.root.parent / "out"
+        out_dir.mkdir()
+        (out_dir / "pic-1.jpeg").write_bytes(b"old")
+        self.ax.image_count = 2
+        rid = self._image(name="pic")
+        cp.process_control(self.daemon, self.cfg, self.ax.system_probes())
+        files = self._delivered(rid)["files"]
+        self.assertEqual([Path(f).name for f in files], ["pic-1-2.jpeg", "pic-2.jpeg"])
+        self.assertEqual((out_dir / "pic-1.jpeg").read_bytes(), b"old")
+
+    def test_image_request_validation(self):
+        _, ref = self._image_env()
+        bad = [
+            {"prompt": " "}, {"outDir": "relative/dir"}, {"refs": [str(ref.with_name("missing.png"))]},
+            {"refs": [str(ref.with_suffix(".txt"))]}, {"aspect": "2:3"}, {"name": "a/b"}, {"waitSec": 5},
+            {"refs": [str(ref)] * 7}, {"token": "../etc"},
+        ]
+        for params in bad:
+            full = {"prompt": "x", "outDir": "/tmp/x", **params}
+            with self.subTest(params=params), self.assertRaises(tb.BridgeError) as ctx:
+                cp._image_spec(full)
+            self.assertTrue(str(ctx.exception).startswith("invalid_image_request"))
+        # The daemon refuses jobs that did not come through submit_image (no staged token).
+        rid = cp.submit(self.client, self.cfg, "generate_image", {"prompt": "x", "outDir": "/tmp/x"},
+                        via="cli", idempotency_key="raw")["requestId"]
+        cp.process_control(self.daemon, self.cfg, self.ax.system_probes())
+        self.assertEqual(self._result(rid)["error"], "invalid_image_request:token")
+
+    def test_image_text_only_reply_fails_with_detail(self):
+        import chat_image
+
+        downloads, ref = self._image_env()
+        self.ax.image_error = chat_image.ImageJobError("no_image_generated", "I can't draw that.")
+        rid = self._image(refs=[str(ref)])
+        cp.process_control(self.daemon, self.cfg, self.ax.system_probes())
+        res = self._result(rid)
+        self.assertEqual((res["status"], res["error"], res["detail"]), ("failed", "no_image_generated", "I can't draw that."))
+        self.ax.image_error = chat_image.ImageJobError("save_panel_not_opened")
+        rid = self._image(key="img2")
+        cp.process_control(self.daemon, self.cfg, self.ax.system_probes())
+        self.assertEqual(self._result(rid)["error"], "gemini_image_failed:save_panel_not_opened")
+
+    def test_image_recovery_after_crash_returns_saved_files_unconfirmed(self):
+        downloads, _ = self._image_env()
+        rid = self._image(key="img-crash", name="crash")
+        token = cp.image_token(None, "img-crash")
+        inbox, in_flight = self.control / "inbox" / f"{rid}.json", self.control / "in_flight" / f"{rid}.json"
+        os.rename(inbox, in_flight)
+        (downloads / f"gemini-out-{token}-1.jpeg").write_bytes(b"half")
+        cp.process_control(self.daemon, self.cfg, self.ax.system_probes(), recover=True)
+        res = self._delivered(rid)
+        self.assertEqual(res["status"], "unconfirmed")
+        self.assertEqual([Path(f).name for f in res["files"]], ["crash.jpeg"])
+        self.assertEqual(list(downloads.iterdir()), [])
+
+    def test_image_cli_and_mcp_tools(self):
+        downloads, ref = self._image_env()
+        ns = tb.build_parser().parse_args([
+            "image", "generate", "--prompt", "cli cat", "--out-dir", str(self.root.parent / "cli"),
+            "--ref", str(ref), "--aspect", "3:4", "--no-wait", "--idempotency-key", "cli-img"])
+        with mock.patch("sys.stdout", new=io.StringIO()) as out:
+            self.assertEqual(cp.run_image_cli(self.client, self.cfg, ns), 0)
+        rid = json.loads(out.getvalue())["requestId"]
+        cp.process_control(self.daemon, self.cfg, self.ax.system_probes())
+        ns = tb.build_parser().parse_args(["image", "request", rid])
+        with mock.patch("sys.stdout", new=io.StringIO()) as out:
+            self.assertEqual(cp.run_image_cli(self.client, self.cfg, ns), 0)
+        self.assertEqual(len(json.loads(out.getvalue())["files"]), 1)
+
+        server = self._server("codex")
+        with self.assertRaises(mcp.JsonRpcError):
+            mcp._validate_tool_args("gemini_image_generate", {"prompt": "x", "out_dir": "/tmp", "aspect": "2:1"})
+        with self.assertRaises(mcp.JsonRpcError):
+            mcp._validate_tool_args("gemini_image_generate", {"prompt": "x", "out_dir": "/tmp", "refs": "one"})
+        done = threading.Event()
+        result = {}
+
+        def call():
+            result["r"] = self._call(server, "gemini_image_generate", prompt="mcp cat",
+                                     out_dir=str(self.root.parent / "mcp"), refs=[str(ref)], timeout_seconds=5)
+            done.set()
+
+        t = threading.Thread(target=call)
+        t.start()
+        deadline = time.time() + 5
+        while not done.is_set() and time.time() < deadline:
+            cp.process_control(self.daemon, self.cfg, self.ax.system_probes())
+            time.sleep(0.1)
+        t.join()
+        is_error, payload = result["r"]
+        self.assertFalse(is_error, payload)
+        self.assertTrue(payload["files"][0].startswith(str(self.root.parent / "mcp")))
+        self.assertNotIn("saved", payload)
+        is_error, again = self._call(server, "gemini_image_wait", request_id=payload["requestId"], timeout_seconds=1)
+        self.assertEqual(again["files"], payload["files"])
+        self.assertEqual(list(downloads.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

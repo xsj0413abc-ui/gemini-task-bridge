@@ -290,3 +290,18 @@ Older pair records without `ownerScope`, `createdVia`, or `controlRequestId` rem
 ### Archive Layout
 - `adapter == "t3"` (normal IDs): `sent/<taskId>.json` + `sent/<taskId>.receipt.json` (`counts["sent"]` increments by `+2`).
 - `adapter == "local"` (and legacy `.receipt`-suffixed IDs): `sent/payloads/<taskId>.json` (`counts["sent/payloads"]`) + `sent/<taskId>.receipt.json` (`counts["sent"]`).
+
+
+## `image` (2.3.0+)
+
+Chat-mode image generation through the daemon (never from the calling process).
+
+```bash
+gemini-task-bridge image generate (--prompt TEXT | --prompt-file FILE) --out-dir DIR \
+  [--ref IMG]... [--aspect 1:1|9:16|3:4|4:3|16:9] [--name STEM] [--wait-sec 300] \
+  [--wait 900] [--idempotency-key KEY] [--no-wait] [--json]
+gemini-task-bridge image request REQUEST_ID [--wait SECONDS] [--json]
+```
+
+- `--wait-sec` is how long Gemini may take to draw (30–900); `--wait` is how long the command waits including queue time.
+- Exit codes: `0` done (`files` lists the saved originals), `2` failed (`error`, `message`, `fix`, maybe `detail`), `3` still pending (continue with `image request`).

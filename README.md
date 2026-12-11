@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Bridge **Claude Code**, **Codex**, **Antigravity**, and **T3 Code** directly to **Google Gemini Desktop (`Gemini.app`) Task mode** via a local stdio MCP server and CLI—so your coding AI can create dedicated Gemini conversations, send tasks, and read verified replies automatically. **macOS only** (requires Python 3.9+ with zero third-party dependencies and `Gemini.app`). **Unofficial community tool**—not affiliated with, endorsed by, or supported by Google.
+Bridge **Claude Code**, **Codex**, **Antigravity**, and **T3 Code** directly to **Google Gemini Desktop (`Gemini.app`) Task mode** via a local stdio MCP server and CLI—so your coding AI can create dedicated Gemini conversations, send tasks, read verified replies, and generate or edit images automatically. **macOS only** (requires Python 3.9+ with zero third-party dependencies and `Gemini.app`). **Unofficial community tool**—not affiliated with, endorsed by, or supported by Google.
 
 > **Verification status:** Offline unit tests and stdio MCP regression suites cover Python 3.9 (pure stdlib) and Python 3.12. Real-host end-to-end acceptance across Codex, Claude Code, and Antigravity is tracked in [mcp-and-multi-agent.md](skills/gemini-task-bridge/references/mcp-and-multi-agent.md#4-two-stage-acceptance-checklist).
 
@@ -72,8 +72,11 @@ Start a new session in your AI host. Ask your AI to create a uniquely named test
 
 ---
 
-## Key Features (v2.2.0)
+## Key Features (v2.3.0)
 
+- **Background Image Generation & Editing (Nano Banana, new in 2.3.0)**:
+  - `gemini_image_generate` / `gemini_image_wait` (plus CLI `image generate` / `image request`) drive Gemini's chat-mode "Create image" tool: attach up to 6 reference images for edits and character consistency, choose 1:1, 9:16, 3:4, 4:3 or 16:9, and get the original files (with C2PA Content Credentials) in the folder you name.
+  - Runs entirely through Accessibility in the background—Gemini is never brought to the front and the clipboard is not used. Image jobs share the single Gemini window with tasks and start only while no task is running.
 - **AI Self-Service Conversation Creation (Background Control Plane)**:
   - `gemini_pair_init` and `gemini_list_chats` (plus CLI `pair init` / `pair gemini-chats`) submit requests to the privileged LaunchAgent over an atomic control queue—so AI hosts never need macOS Accessibility permission.
   - Per-scope quota of **10 enabled pairs** prevents runaway chat creation, with idempotent request keys and crash-safe startup recovery.
@@ -174,6 +177,7 @@ gemini-task-bridge/
 │       ├── control_plane.py                # Daemon control queue, quotas & crash recovery
 │       ├── error_catalog.py                # Bilingual human-readable error messages & fixes
 │       ├── bridge_ax.py                    # macOS Accessibility & DiagnosticLogWatcher driver
+│       ├── chat_image.py                   # Chat-mode image generation driver (Create image)
 │       ├── mcp_server.py                   # Zero-dependency stdlib stdio MCP server
 │       └── install.sh                      # Atomic non-destructive local installer
 └── tests/                                  # Offline unit & stdio MCP regression tests

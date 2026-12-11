@@ -1,11 +1,11 @@
 ---
 name: gemini-task-bridge
-description: Unofficial macOS bridge connecting Claude Code, Codex, Antigravity, and T3 Code to Google Gemini Desktop (Gemini.app) Task conversations via a zero-dependency stdio MCP server, background control plane, and CLI. Use when installing, diagnosing (doctor), or using gemini-task-bridge (or legacy t3-gemini-bridge), creating or binding Gemini Task chats with gemini_pair_init or gemini_list_chats, dispatching tasks via MCP (gemini_send, gemini_wait, gemini_read) or CLI (send, task wait), handling needs_attention cards, or switching routing modes. 适用于在 macOS 上通过 MCP 或 CLI 桥接 Gemini Desktop Task 对话、自动新建对话、派发任务与排查报错。Do not use for Gemini CLI, API keys in provider settings, or non-macOS hosts.
+description: Unofficial macOS bridge connecting Claude Code, Codex, Antigravity, and T3 Code to Google Gemini Desktop (Gemini.app) Task conversations via a zero-dependency stdio MCP server, background control plane, and CLI. Use when installing, diagnosing (doctor), or using gemini-task-bridge (or legacy t3-gemini-bridge), creating or binding Gemini Task chats with gemini_pair_init or gemini_list_chats, dispatching tasks via MCP (gemini_send, gemini_wait, gemini_read) or CLI (send, task wait), generating or editing images with Gemini's chat-mode Create image / Nano Banana (gemini_image_generate, gemini_image_wait, CLI image generate), handling needs_attention cards, or switching routing modes. 适用于在 macOS 上通过 MCP 或 CLI 桥接 Gemini Desktop Task 对话、自动新建对话、派发任务、用 Gemini 对话模式（Nano Banana）后台出图改图与排查报错。Do not use for Gemini CLI, API keys in provider settings, or non-macOS hosts.
 license: MIT
 metadata:
   short-description: Unofficial macOS bridge to Gemini Desktop Task mode for Claude Code, Codex, Antigravity, and T3 Code
   platform: macos
-  version: "2.2.2"
+  version: "2.3.0"
 ---
 
 # Gemini Task Bridge (`gemini-task-bridge`)
@@ -104,6 +104,23 @@ On `workspace_not_bookmarked_in_gemini`, ask the user to select that folder once
 - **Long tasks:** the bridge gives up after 30 minutes unless you pass `max_task_minutes` (CLI `--max-task-minutes`). A timed-out result carries `partialMessage` with what Gemini wrote so far. Prefer splitting work into tasks under ~20 minutes.
 - **Workspace files:** Gemini reads the workspace folder as it is on disk right now. Check out the branch you want reviewed before sending.
 - **`captureChannel: ax_capture_stopped`** in a receipt means Gemini's answer was stopped part-way; the message is partial.
+
+---
+
+## Workflow 3b — Generate or Edit Images (chat mode "Create image")
+
+Use this for pictures. Do **not** ask a Task pair to draw: Task mode can make an image but cannot hand you the file (it detours through a temporary Google Slides deck, takes ~9 minutes and returns a smaller image).
+
+- **MCP:** `gemini_image_generate` with `prompt` and `out_dir` (absolute). Optional: `refs` (absolute paths to up to 6 png/jpg/webp/heic files, ≤ 20 MB each) to edit an image or keep a character consistent, `aspect` (`1:1`, `9:16`, `3:4`, `4:3`, `16:9`), `name` (file name stem), `max_draw_seconds` (30–900, default 300). It returns `files` (saved originals) when done within `timeout_seconds`; otherwise `completed: false` plus `requestId` → call `gemini_image_wait` with that `request_id`. A call without `idempotency_key` always starts a new job, so never re-call it just to keep waiting.
+- **CLI:**
+  ```bash
+  gemini-task-bridge image generate --prompt "..." --out-dir /abs/out --ref /abs/ref.png --aspect 9:16 --name cover --json
+  gemini-task-bridge image request <requestId> --wait 300 --json   # exit 3 = still pending
+  ```
+- Output: about 1530×2720 for 9:16 and 1752×2336 for 3:4, JPEG, with Google's C2PA Content Credentials. If Gemini draws several images, they are saved as `<name>-1`, `<name>-2`, …; existing files are never overwritten.
+- Each job opens a new Gemini chat (it stays in Gemini's sidebar). Typical time is 20–90 s plus queue time: image jobs and tasks share one Gemini window, and an image job starts only while no task is running.
+- Runs entirely in the background through Accessibility: Gemini is not activated and the clipboard is untouched. File handling happens in the calling process (your agent), not the daemon, because macOS keeps the daemon out of Downloads/Desktop: references are copied briefly into `~/Downloads` as `gemini-ref-*`, Gemini saves its originals there as `gemini-out-*`, and the result call moves them into `out_dir`. So `out_dir` can be any folder your agent can write to, and the files only appear once you call `gemini_image_generate` / `gemini_image_wait` (or `image request`) and it returns `files`.
+- `no_image_generated` means Gemini answered in text (the reply is in `detail`): rewrite the prompt. `gemini_image_failed:<step>` names the UI step that failed; retry once, and report the step if it repeats (Gemini's UI may have changed).
 
 ---
 

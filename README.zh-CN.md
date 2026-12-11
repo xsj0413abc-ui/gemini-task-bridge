@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-通过本地 stdio MCP Server 和 CLI，把 **Claude Code**、**Codex**、**Antigravity** 和 **T3 Code** 直接接到 **Google Gemini 桌面端（`Gemini.app`）Task 模式**，让你的编程 AI 能自动新建专属 Gemini 对话、派发任务并读回结果。**仅支持 macOS**（零第三方 Python 依赖，需要 Python 3.9+ 和 `Gemini.app`）。**非 Google 官方工具**，与 Google 无任何关联或背书。
+通过本地 stdio MCP Server 和 CLI，把 **Claude Code**、**Codex**、**Antigravity** 和 **T3 Code** 直接接到 **Google Gemini 桌面端（`Gemini.app`）Task 模式**，让你的编程 AI 能自动新建专属 Gemini 对话、派发任务、读回结果，还能后台出图改图。**仅支持 macOS**（零第三方 Python 依赖，需要 Python 3.9+ 和 `Gemini.app`）。**非 Google 官方工具**，与 Google 无任何关联或背书。
 
 > **验证状态：** 离线单元测试与 stdio MCP 回归测试覆盖 Python 3.9（纯标准库）和 Python 3.12。Codex、Claude Code、Antigravity 的真实宿主端到端验收清单见 [mcp-and-multi-agent.md](skills/gemini-task-bridge/references/mcp-and-multi-agent.md#4-two-stage-acceptance-checklist)。
 
@@ -72,8 +72,11 @@ npx skills add xsj0413abc-ui/gemini-task-bridge
 
 ---
 
-## 核心特性（v2.2.0）
+## 核心特性（v2.3.0）
 
+- **后台出图、改图（Nano Banana，2.3.0 新增）**：
+  - `gemini_image_generate` / `gemini_image_wait`（以及 CLI 的 `image generate` / `image request`）调用 Gemini 对话模式的「生成图片」工具：最多附 6 张参考图用于改图和保持角色一致，比例可选 1:1、9:16、3:4、4:3、16:9，原图（含 C2PA 内容凭证）直接落到你指定的目录。
+  - 全程通过辅助功能在后台完成，不把 Gemini 拉到前台，也不占剪贴板；出图任务与 Task 任务共用同一个 Gemini 窗口，只在没有任务运行时开始。
 - **AI 自主新建 Gemini 对话（后台控制面）**：
   - `gemini_pair_init`、`gemini_list_chats`（以及 CLI 的 `pair init` / `pair gemini-chats`）通过原子控制队列交给后台 LaunchAgent 执行，AI 宿主进程永远不需要辅助功能权限。
   - 每个 `--scope` 上限 **10 个启用配对**，支持幂等键防重与崩溃中断恢复。
@@ -174,6 +177,7 @@ gemini-task-bridge/
 │       ├── control_plane.py                # 后台控制队列、配额与中断恢复
 │       ├── error_catalog.py                # 中英文错误说明与修复建议
 │       ├── bridge_ax.py                    # macOS Accessibility 与 DiagnosticLogWatcher 驱动
+│       ├── chat_image.py                   # 对话模式出图驱动（生成图片）
 │       ├── mcp_server.py                   # 零依赖标准库 stdio MCP Server
 │       └── install.sh                      # 原子无损本地安装脚本
 └── tests/                                  # 离线单元与 stdio MCP 回归测试

@@ -125,6 +125,23 @@ class MockAXDriver:
         self.injected_prompts.append((target_title, init_prompt))
         return True, target_title, "renamed"
 
+    def generate_image_chat(self, pid: int, *, prompt: str, staged_refs: list, aspect, wait_s: float,
+                            name_prefix: str) -> dict:
+        import control_plane
+
+        self.image_jobs = getattr(self, "image_jobs", [])
+        self.image_jobs.append({"prompt": prompt, "aspect": aspect,
+                                "refs": [(Path(r).name, Path(r).read_bytes()) for r in staged_refs]})
+        if getattr(self, "image_error", None):
+            raise self.image_error
+        saved = []
+        for i in range(getattr(self, "image_count", 1)):
+            out = control_plane.DOWNLOADS / f"{name_prefix}-{i + 1}.jpeg"
+            out.write_bytes(b"jpeg-%d" % i)
+            saved.append(str(out))
+        self.current_title = "Generated chat"
+        return {"saved": saved, "chatTitle": "Generated chat", "reply": "", "seconds": 1.0}
+
 
 def make_fake_t3_cli(bin_dir: Path, log_path: Path, mode: str = "ok") -> Path:
     cli = bin_dir / "fake_t3.py"
