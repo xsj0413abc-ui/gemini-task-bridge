@@ -1777,7 +1777,9 @@ class MacOSAXBridge:
                     title_l = title.strip().lower()
                     if ident == "copy-button" or desc_l in ("拷贝", "copy", "copy response") or title_l in ("拷贝", "copy", "copy response"):
                         has_copy = True
-                    elif ident == "copy-button-copy-button":
+                    elif ident == "copy-button-copy-button" or ident.startswith("tab_stop_rich_image_card_"):
+                        # A reply that carries an image is exposed as one image-card button whose
+                        # description holds the reply text (including the DONE sentinel).
                         extract_text = True
                 elif role in ("AXHeading", "AXStaticText", "AXWebArea"):
                     extract_text = True
@@ -1792,7 +1794,7 @@ class MacOSAXBridge:
                         val = desc
                     else:
                         val = ax_val or desc or title
-                    val_s = (val or "").strip()
+                    val_s = (val or "").replace("￼", "").strip()  # drop image placeholders
                     if (
                         val_s
                         and val_s not in CHROME_TEXTS
@@ -1823,6 +1825,12 @@ class MacOSAXBridge:
             }
         finally:
             self.cf.CFRelease(app_el)
+
+    def generate_image_chat(self, pid: int, **kwargs: Any) -> dict[str, Any]:
+        """Chat mode "Create image" job; see chat_image.run_job for arguments and result."""
+        import chat_image
+
+        return chat_image.run_job(self, pid, **kwargs)
 
     def create_task_conversation(
         self,

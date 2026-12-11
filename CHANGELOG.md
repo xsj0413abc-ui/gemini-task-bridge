@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.0
+
+- **Image generation in chat mode.** New MCP tools `gemini_image_generate` / `gemini_image_wait` and CLI `image generate` / `image request` use Gemini's chat-mode "Create image" tool (Nano Banana). Reference images (up to 6) can be attached for edits and character consistency; aspect ratios 1:1, 9:16, 3:4, 4:3 and 16:9 are supported. The original files, including their C2PA Content Credentials, are saved into the folder you name. Everything runs through Accessibility in the background: Gemini is never activated and the clipboard is not used. Image jobs share the one Gemini window with tasks and only start while no task is running.
+- **Replies that carry an image no longer hang the queue.** When a Task reply contained an image, its text (including the DONE marker) sat inside the image card and was not read, so the task stayed in flight until it timed out. Image-card text is now read.
+- Checked against Gemini.app 1.153.4.
+
 ## 2.2.2
 
 Fixes from a long multi-pair session where Gemini.app froze twice and most tasks failed.
