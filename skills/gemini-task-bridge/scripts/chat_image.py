@@ -1,6 +1,6 @@
 """Chat-mode image generation in Gemini.app, driven only through Accessibility.
 
-Flow (all background, nothing is activated and the clipboard is untouched):
+Flow (Accessibility with foreground checks, no clipboard):
 new chat -> Chat mode -> Attach -> "Create image" -> attach all reference files through
 one open panel (tucked into a screen corner) -> set the prompt -> pick an aspect ratio -> submit -> wait for image
 cards -> card menu "Save image..." -> save panel into Downloads -> caller moves files.
@@ -9,11 +9,12 @@ Python 3.9+ standard library only.
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 from pathlib import Path
 import re
 import time
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 IMAGE_TOOL_TITLES = ("生成图片", "Create image", "Create images", "Create an image")
 FILE_ITEM_TITLES = ("文件", "Files", "File", "Upload files")
@@ -140,7 +141,12 @@ class ChatImageDriver:
         self._find(root, visit, depth=depth, nodes=nodes, skip_menubar=True)
         return out
 
+    def _require_background(self) -> None:
+        if self.br.is_frontmost(self.pid):
+            raise ImageJobError("gemini_in_use")
+
     def _press(self, el: int, action: str = "AXPress") -> None:
+        self._require_background()
         if self.br.perform_action(el, action) != 0:
             raise ImageJobError("ax_press_failed", action)
 
@@ -161,6 +167,84 @@ class ChatImageDriver:
 
         return self._find(app, match, skip_menubar=True)
 
+    def _menu_host(self, trigger: int) -> int | None:
+        """Gemini puts an open SwiftUI menu on the trigger's nearest hosting view."""
+        parent = self.br._copy_attr(trigger, "AXParent")
+        for _ in range(8):
+            if not parent:
+                return None
+            if self._s(parent, "AXSubrole") == "AXHostingView":
+                return parent
+            old = parent
+            parent = self.br._copy_attr(old, "AXParent")
+            self._release(old)
+        self._release(parent)
+        return None
+
+    def _local_menu_item(self, host: int, titles: tuple[str, ...], prefix: bool) -> int | None:
+        # The menu is usually the last child. Walking the whole chat here can keep
+        # an always-on-top menu over another app for several seconds.
+        children = self._children(host)
+        try:
+            for menu in reversed(children):
+                if self._s(menu, "AXRole") != "AXMenu":
+                    continue
+                items = self._children(menu)
+                try:
+                    for item in items:
+                        if self._s(item, "AXRole") != "AXMenuItem":
+                            continue
+                        title = self._s(item, "AXTitle").strip()
+                        matches = title.startswith(titles) if prefix else title in titles
+                        if matches:
+                            self.br.cf.CFRetain(item)
+                            return item
+                finally:
+                    self._release(*items)
+        finally:
+            self._release(*children)
+        return None
+
+    def _choose_menu(self, app: int, trigger: int, titles: tuple[str, ...], error: str,
+                     *, context: bool = False) -> None:
+        self._require_background()
+        host = self._menu_host(trigger)
+        try:
+            for attempt in range(2):
+                if host:
+                    item = self._local_menu_item(host, titles, context)
+                else:
+                    item = self._menu_item(app, titles, prefix=context)
+                if item and attempt == 0:
+                    self._release(item)
+                    raise ImageJobError("gemini_in_use")
+                if not item:
+                    self._require_background()
+                    if context:
+                        # AXShowMenu can block until the menu closes. Only shorten the
+                        # timeout on this card, then confirm by finding the menu item.
+                        timeout = self.br.ax.AXUIElementSetMessagingTimeout
+                        timeout(trigger, 0.005)
+                        try:
+                            self.br.perform_action(trigger, "AXShowMenu")
+                        finally:
+                            timeout(trigger, 0.0)
+                    else:
+                        self._press(trigger)
+                    if host:
+                        item = _wait(lambda: self._local_menu_item(host, titles, context), 0.25, 0.005)
+                    if not item:
+                        item = _wait(lambda: self._menu_item(app, titles, prefix=context), 3 + 2 * attempt)
+                if item:
+                    try:
+                        self._press(item)
+                    finally:
+                        self._release(item)
+                    return
+            raise ImageJobError(error, titles[0])
+        finally:
+            self._release(host)
+
     def _window(self, app: int, ident: str) -> int | None:
         return self._find(app, lambda el, r: r == "AXWindow" and self._s(el, "AXIdentifier") == ident, depth=1)
 
@@ -171,11 +255,16 @@ class ChatImageDriver:
         return win
 
     def _rows(self, outline: int) -> list[int]:
+        return self._children(outline, "AXRows")
+
+    def _children(self, el: int, attr: str = "AXChildren") -> list[int]:
         cf = self.br.cf
-        ref = self.br._copy_attr(outline, "AXRows")
+        ref = self.br._copy_attr(el, attr)
         if not ref:
             return []
         try:
+            if cf.CFGetTypeID(ref) != cf.CFArrayGetTypeID():
+                return []
             rows = [int(cf.CFArrayGetValueAtIndex(ref, i)) for i in range(int(cf.CFArrayGetCount(ref)))]
             for r in rows:
                 cf.CFRetain(r)
@@ -191,6 +280,7 @@ class ChatImageDriver:
         try:
             for r in rows:
                 if text in self._row_texts(r):
+                    self._require_background()
                     return self.br.ax.AXUIElementSetAttributeValue(r, self.br._attr("AXSelected"), self.br._k_true) == 0
             return False
         finally:
@@ -200,17 +290,47 @@ class ChatImageDriver:
         return self._find(root, lambda el, r: r == "AXOutline" and (
             self._s(el, "AXDescription") in names or self._s(el, "AXIdentifier") in names))
 
-    def _cancel_panels(self, app: int) -> None:
-        for ident in ("open-panel", "save-panel"):
-            w = self._window(app, ident)
-            if w:
-                try:
-                    btn = self._find(w, lambda el, r: self._s(el, "AXIdentifier") == "CancelButton")
-                    if btn:
-                        self.br.perform_action(btn, "AXPress")
-                        self._release(btn)
-                finally:
-                    self._release(w)
+    def _cancel_panel(self, panel: int) -> None:
+        if self.br.is_frontmost(self.pid):
+            return
+        btn = self._find(panel, lambda el, r: self._s(el, "AXIdentifier") == "CancelButton")
+        if btn:
+            try:
+                if not self.br.is_frontmost(self.pid):
+                    self.br.perform_action(btn, "AXPress")
+            finally:
+                self._release(btn)
+
+    @contextlib.contextmanager
+    def _file_panel(self, app: int, ident: str, trigger: Callable[[], None]) -> Iterator[int]:
+        """Only move, edit or cancel the specific panel opened by this operation."""
+        self._require_background()
+        if self._window_present(app, "open-panel") or self._window_present(app, "save-panel"):
+            raise ImageJobError("gemini_in_use")
+        was_hidden = self.br.is_hidden(self.pid)
+        trigger()
+        panel = _wait(lambda: self._window(app, ident), 10, 0.01)
+        if not panel:
+            raise ImageJobError("file_panel_not_opened" if ident == "open-panel" else "save_panel_not_opened")
+        try:
+            self._require_background()
+            self._tuck(app, panel)
+            yield panel
+        except Exception:
+            self._cancel_panel(panel)
+            raise
+        finally:
+            self._release(panel)
+            self._restore_hidden(app, was_hidden, ident)
+
+    def _restore_hidden(self, app: int, was_hidden: bool, ident: str) -> None:
+        # AppKit can unhide Gemini when presenting a file panel. Hiding the
+        # panel itself removes its controls from AX and can leave it stuck.
+        if not was_hidden or self.br.is_frontmost(self.pid) or self.br.is_hidden(self.pid):
+            return
+        if _wait(lambda: not self._window_present(app, ident), 1.0, 0.05):
+            if not self.br.is_frontmost(self.pid):
+                self.br.set_hidden(self.pid, True)
 
     def _count(self, root: int, pred: Callable[[int, str], bool]) -> int:
         els = self._all(root, pred)
@@ -262,6 +382,7 @@ class ChatImageDriver:
 
     # ---------- steps ----------
     def start(self) -> None:
+        self._require_background()
         ok, _ = self.br.ensure_main_window_silent(self.pid)
         if not ok:
             raise ImageJobError("no_main_window")
@@ -307,21 +428,7 @@ class ChatImageDriver:
         if not attach:
             raise ImageJobError("attach_button_not_found")
         try:
-            item = None
-            for attempt in range(2):
-                item = self._menu_item(app, titles)  # menu may already be open
-                if item:
-                    break
-                self._press(attach)
-                item = _wait(lambda: self._menu_item(app, titles), 3 + 2 * attempt)
-                if item:
-                    break
-            if not item:
-                raise ImageJobError("attach_menu_item_not_found", titles[0])
-            try:
-                self._press(item)
-            finally:
-                self._release(item)
+            self._choose_menu(app, attach, titles, "attach_menu_item_not_found")
         finally:
             self._release(attach)
 
@@ -371,12 +478,11 @@ class ChatImageDriver:
             win = self._main(app)
             try:
                 before = self._attachment_count(win)
-                self._choose_attach_item(app, win, FILE_ITEM_TITLES)
-                panel = _wait(lambda: self._window(app, "open-panel"), 8, 0.05)
-                if not panel:
-                    raise ImageJobError("file_panel_not_opened")
-                self._tuck(panel)
-                try:
+
+                def open_files() -> None:
+                    self._choose_attach_item(app, win, FILE_ITEM_TITLES)
+
+                with self._file_panel(app, "open-panel", open_files) as panel:
                     side = self._outline(panel, *SIDEBAR_DESCS)
                     if not side:
                         raise ImageJobError("file_panel_sidebar_not_found")
@@ -410,28 +516,20 @@ class ChatImageDriver:
                         self._press(open_btn)
                     finally:
                         self._release(open_btn)
-                finally:
-                    self._release(panel)
                 want = before + len(staged)
                 if not _wait(lambda: self._attachment_count(win) >= want, 20 + 5 * len(staged), 0.5):
                     raise ImageJobError("ref_attach_failed", ", ".join(f.name for f in staged))
             finally:
                 self._release(win)
         except _MultiSelectRefused:
-            self._cancel_panels(app)
-            _wait(lambda: not self._window_present(app, "open-panel"), 3)
-            self._release(app)
-            app = 0
+            if not _wait(lambda: not self._window_present(app, "open-panel"), 3):
+                raise ImageJobError("file_panel_not_closed")
             for f in staged:
                 self.attach_files([f])
-        except ImageJobError:
-            self._cancel_panels(app)
-            raise
         finally:
-            if app:
-                self._release(app)
+            self._release(app)
 
-    def _tuck(self, panel: int) -> None:
+    def _tuck(self, app: int, panel: int) -> None:
         """Push a file panel into the bottom-left corner. macOS keeps a ~40 pt sliver on screen,
         but the panel no longer covers the user's work. Not remembered for the next panel."""
         try:
@@ -442,7 +540,17 @@ class ChatImageDriver:
             val = ax.AXValueCreate(1, ctypes.byref(pt))  # kAXValueCGPointType
             if val:
                 try:
-                    ax.AXUIElementSetAttributeValue(panel, self.br._attr("AXPosition"), val)
+                    # AppKit animates AXPosition when enhanced accessibility is
+                    # enabled. Restore Gemini's own flag even if the panel vanishes.
+                    attr = self.br._attr("AXEnhancedUserInterface")
+                    enhanced = self.br._get_bool(app, "AXEnhancedUserInterface")
+                    try:
+                        if enhanced:
+                            ax.AXUIElementSetAttributeValue(app, attr, self.br._k_false)
+                        ax.AXUIElementSetAttributeValue(panel, self.br._attr("AXPosition"), val)
+                    finally:
+                        if enhanced:
+                            ax.AXUIElementSetAttributeValue(app, attr, self.br._k_true)
                 finally:
                     self.br.cf.CFRelease(val)
         except Exception:
@@ -463,6 +571,7 @@ class ChatImageDriver:
                 if hit is None:
                     return False
                 chosen.append(hit)
+            self._require_background()
             if len(chosen) == 1:
                 return self.br.ax.AXUIElementSetAttributeValue(chosen[0], self.br._attr("AXSelected"), self.br._k_true) == 0
             arr = _cf_array(self.br.cf, chosen)
@@ -493,6 +602,9 @@ class ChatImageDriver:
                 if not ta:
                     raise ImageJobError("composer_not_found")
                 try:
+                    self._require_background()
+                    if self._s(ta, "AXValue").strip():
+                        raise ImageJobError("gemini_in_use")
                     cf_text = self.br._cfstr(prompt)
                     try:
                         err = self.br.ax.AXUIElementSetAttributeValue(ta, self.br._attr("AXValue"), cf_text)
@@ -515,6 +627,13 @@ class ChatImageDriver:
                         raise ImageJobError("attachment_count_mismatch",
                                             f"expected {expected_attachments}, composer has {have}")
                 try:
+                    # Upload can take up to 90 s. Never submit a changed draft.
+                    current = self.br._find_composer(win)
+                    try:
+                        if not current or self._s(current, "AXValue") != prompt:
+                            raise ImageJobError("gemini_in_use")
+                    finally:
+                        self._release(current)
                     self._press(send)
                 finally:
                     self._release(send)
@@ -540,21 +659,7 @@ class ChatImageDriver:
         if not btn:
             raise ImageJobError("aspect_button_not_found")
         try:
-            item = None
-            for attempt in range(2):
-                item = self._menu_item(app, (aspect,))
-                if item:
-                    break
-                self._press(btn)
-                item = _wait(lambda: self._menu_item(app, (aspect,)), 3)
-                if item:
-                    break
-            if not item:
-                raise ImageJobError("aspect_not_available", aspect)
-            try:
-                self._press(item)
-            finally:
-                self._release(item)
+            self._choose_menu(app, btn, (aspect,), "aspect_not_available")
             time.sleep(0.5)
         finally:
             self._release(btn)
@@ -569,7 +674,18 @@ class ChatImageDriver:
                 last: list[int] = []
                 stable = 0
                 idle_reply, idle_since = None, 0.0
+                paused = False
+                last_title = None
                 while time.monotonic() < deadline:
+                    if self.br.is_frontmost(self.pid):
+                        paused = True
+                        last, stable, idle_reply = [], 0, None
+                        time.sleep(1.0)
+                        continue
+                    title = self.title()
+                    if paused and (not last_title or title != last_title):
+                        raise ImageJobError("gemini_in_use")
+                    last_title, paused = title, False
                     busy = self.br._has_stop_button(win)
                     cards = self._card_indices(win)
                     if not busy and cards:
@@ -588,6 +704,8 @@ class ChatImageDriver:
                         idle_reply = None
                     last = cards
                     time.sleep(2.0)
+                if paused:
+                    raise ImageJobError("gemini_in_use")
                 raise ImageJobError("image_wait_timeout", self.reply_text())
             finally:
                 self._release(win)
@@ -614,35 +732,20 @@ class ChatImageDriver:
         target = DOWNLOADS / stem
         app = self._app()
         try:
-            win = self._main(app)
-            try:
-                card = self._find(win, lambda el, r: self._card_index(el) == index, skip_menubar=True)
-                if not card:
-                    raise ImageJobError("image_card_not_found", str(index))
+            def open_save() -> None:
+                win = self._main(app)
                 try:
-                    item = None
-                    for _ in range(2):
-                        # The context menu runs a modal loop, so AXShowMenu often reports an error
-                        # even though the menu opened; trust the menu item instead of the return code.
-                        self.br.perform_action(card, "AXShowMenu")
-                        item = _wait(lambda: self._menu_item(app, SAVE_IMAGE_PREFIXES, prefix=True), 3)
-                        if item:
-                            break
-                    if not item:
-                        raise ImageJobError("save_menu_not_found")
+                    card = self._find(win, lambda el, r: self._card_index(el) == index, skip_menubar=True)
+                    if not card:
+                        raise ImageJobError("image_card_not_found", str(index))
                     try:
-                        self._press(item)
+                        self._choose_menu(app, card, SAVE_IMAGE_PREFIXES, "save_menu_not_found", context=True)
                     finally:
-                        self._release(item)
+                        self._release(card)
                 finally:
-                    self._release(card)
-            finally:
-                self._release(win)
-            panel = _wait(lambda: self._window(app, "save-panel"), 10, 0.05)
-            if not panel:
-                raise ImageJobError("save_panel_not_opened")
-            self._tuck(panel)
-            try:
+                    self._release(win)
+
+            with self._file_panel(app, "save-panel", open_save) as panel:
                 self._save_location_downloads(app, panel)
                 field = self._find(panel, lambda el, r: self._s(el, "AXIdentifier") == "saveAsNameTextField")
                 if not field:
@@ -651,6 +754,7 @@ class ChatImageDriver:
                     suffix = Path(self._s(field, "AXValue")).suffix.lower()
                     name = stem + (suffix if suffix in (".jpeg", ".jpg", ".png", ".webp", ".gif") else ".jpeg")
                     target = DOWNLOADS / name
+                    self._require_background()
                     cf_name = self.br._cfstr(name)
                     try:
                         self.br.ax.AXUIElementSetAttributeValue(field, self.br._attr("AXValue"), cf_name)
@@ -667,8 +771,6 @@ class ChatImageDriver:
                     self._press(ok)
                 finally:
                     self._release(ok)
-            finally:
-                self._release(panel)
 
             def landed() -> bool:
                 try:
@@ -681,9 +783,6 @@ class ChatImageDriver:
             if not _wait(landed, 30, 0.5):
                 raise ImageJobError("saved_file_not_found", target.name)
             return target
-        except ImageJobError:
-            self._cancel_panels(app)
-            raise
         finally:
             self._release(app)
 
@@ -731,7 +830,8 @@ def run_job(br: Any, pid: int, *, prompt: str, staged_refs: list[Path], aspect: 
     try:
         cards, reply = drv.wait_cards(wait_s)
     except ImageJobError as exc:
-        exc.detail = f"[Gemini chat: {drv.title()}] {exc.detail}".strip()
+        if exc.code != "gemini_in_use":
+            exc.detail = f"[Gemini chat: {drv.title()}] {exc.detail}".strip()
         raise
     title = drv.title()
     if not cards:

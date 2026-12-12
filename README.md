@@ -76,7 +76,7 @@ Start a new session in your AI host. Ask your AI to create a uniquely named test
 
 - **Background Image Generation & Editing (Nano Banana, new in 2.3.0)**:
   - `gemini_image_generate` / `gemini_image_wait` (plus CLI `image generate` / `image request`) drive Gemini's chat-mode "Create image" tool: attach up to 6 reference images for edits and character consistency, choose 1:1, 9:16, 3:4, 4:3 or 16:9, and get the original files (with C2PA Content Credentials) in the folder you name.
-  - Runs entirely through Accessibility in the background—Gemini is never brought to the front and the clipboard is not used. Image jobs share the single Gemini window with tasks and start only while no task is running.
+  - Leave the Gemini main window open behind another app. Image jobs, new pairs and task dispatch wait while Gemini is frontmost. The bridge uses Accessibility and leaves the clipboard alone. macOS menus and file panels can still flash briefly over other windows.
 - **AI Self-Service Conversation Creation (Background Control Plane)**:
   - `gemini_pair_init` and `gemini_list_chats` (plus CLI `pair init` / `pair gemini-chats`) submit requests to the privileged LaunchAgent over an atomic control queue—so AI hosts never need macOS Accessibility permission.
   - Per-scope quota of **10 enabled pairs** prevents runaway chat creation, with idempotent request keys and crash-safe startup recovery.

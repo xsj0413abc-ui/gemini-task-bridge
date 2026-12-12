@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.2
+
+- New image jobs, pair creation and task dispatch wait while Gemini is frontmost. The bridge no longer uses File → Open App to reopen a closed main window.
+- Image menus are selected directly from the trigger's hosting view when available. Open and save panels move to the corner without the usual slide animation. Menus and panels can still flash briefly.
+- A file panel can unhide Gemini. The bridge restores its hidden state after the panel closes if the user has not taken the foreground. During image generation the bridge waits for the user to leave Gemini and checks the conversation before resuming.
+
 ## 2.3.1
 
 Fixes from the first production day of image generation.

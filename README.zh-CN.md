@@ -76,7 +76,7 @@ npx skills add xsj0413abc-ui/gemini-task-bridge
 
 - **后台出图、改图（Nano Banana，2.3.0 新增）**：
   - `gemini_image_generate` / `gemini_image_wait`（以及 CLI 的 `image generate` / `image request`）调用 Gemini 对话模式的「生成图片」工具：最多附 6 张参考图用于改图和保持角色一致，比例可选 1:1、9:16、3:4、4:3、16:9，原图（含 C2PA 内容凭证）直接落到你指定的目录。
-  - 全程通过辅助功能在后台完成，不把 Gemini 拉到前台，也不占剪贴板；出图任务与 Task 任务共用同一个 Gemini 窗口，只在没有任务运行时开始。
+  - 请保留 Gemini 主窗口，切回其他应用。你使用 Gemini 时，出图、新建配对和普通任务会等待。桥接通过辅助功能操作，不占用剪贴板。macOS 的菜单和文件窗口仍可能短暂闪现。
 - **AI 自主新建 Gemini 对话（后台控制面）**：
   - `gemini_pair_init`、`gemini_list_chats`（以及 CLI 的 `pair init` / `pair gemini-chats`）通过原子控制队列交给后台 LaunchAgent 执行，AI 宿主进程永远不需要辅助功能权限。
   - 每个 `--scope` 上限 **10 个启用配对**，支持幂等键防重与崩溃中断恢复。
@@ -86,7 +86,7 @@ npx skills add xsj0413abc-ui/gemini-task-bridge
 - **多宿主隔离的零依赖 Stdio MCP Server（`gemini-task-bridge mcp`）**：
   - 纯 Python 3.9+ 标准库实现 JSON-RPC 2.0，兼容 MCP `2025-06-18`、`2025-03-26`（支持 batch）与 `2024-11-05`。
   - 通过 `--scope <name>` 隔离不同宿主的配对与任务；工具参数同时兼容蛇形与驼峰（`pair_id`/`pairId`、`task_id`/`taskId`、`idempotency_key`/`idempotencyKey`）；默认 `--adapter-filter local`，不碰线上 T3 配对。
-- **崩溃安全队列与零焦点抢占**：
+- **崩溃恢复与前台保护**：
   - 三段式隐形暂存 + `atomic_rename_excl`（`st_nlink == 1`）、Pre-AX `dispatching` 过渡态与 Step C 锁内复验，通过 `AXValue`/`AXPress` 静默投递，不占剪贴板也不抢前台焦点。
 - **中英文双语 `needs_attention` 检测与 TCC 防呆**：
   - 同时识别英文 `Needs attention` 与中文 `需要注意` 徽标及确认卡片，暂停等待人工确认而不越权自动点击。
