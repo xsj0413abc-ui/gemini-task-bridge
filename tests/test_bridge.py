@@ -37,6 +37,7 @@ class MockAXDriver:
         self.screen_locked = False
         self.gemini_running = True
         self.gemini_pid = 99999
+        self.frontmost = False
         self.current_title = "New chat"
         self.conversations: dict[str, dict] = {}
         self.injected_prompts: list[tuple[str, str]] = []
@@ -48,6 +49,9 @@ class MockAXDriver:
 
     def probe_responsive(self, pid: int) -> bool | None:
         return self.responsive
+
+    def is_frontmost(self, pid: int) -> bool:
+        return self.frontmost
 
     def system_probes(self) -> dict:
         return {
@@ -1476,6 +1480,49 @@ class BridgePhase1Tests(unittest.TestCase):
         self.assertEqual(st2["status"], "needs_attention")
         self.assertEqual(st2["attentionEpisode"], 2)
 
+    def test_silent_window_probe_never_opens_or_hides_gemini(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.has_usable_main_window = mock.Mock(side_effect=[True, False])
+        bx.set_hidden = mock.Mock()
+        bx._app_el = mock.Mock(side_effect=AssertionError("unexpected menu access"))
+        self.assertEqual(bx.ensure_main_window_silent(999, keep_hidden=True), (True, False))
+        self.assertEqual(bx.ensure_main_window_silent(999, keep_hidden=False), (False, False))
+        bx.set_hidden.assert_not_called()
+
+    def test_frontmost_probe_treats_missing_ax_attribute_as_in_use(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        bx._app_el = mock.Mock(return_value=101)
+        bx._copy_attr = mock.Mock(side_effect=[None, 202, 203])
+        bx.cf.CFGetTypeID.return_value = bx.cf.CFBooleanGetTypeID.return_value = 1
+        bx.cf.CFBooleanGetValue.side_effect = [False, True]
+        self.assertTrue(bx.is_frontmost(999))
+        self.assertFalse(bx.is_frontmost(999))
+        self.assertTrue(bx.is_frontmost(999))
+        bx._copy_attr.assert_called_with(101, "AXFrontmost")
+
+    def test_frontmost_chat_can_be_read_but_not_switched(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.has_usable_main_window = mock.Mock(return_value=True)
+        bx.is_frontmost = mock.Mock(return_value=True)
+        bx.get_window_title = mock.Mock(return_value="Current")
+        bx._app_el = mock.Mock(side_effect=AssertionError("unexpected navigation"))
+        self.assertEqual(bx.open_conversation(999, "Current"), (True, "already_open"))
+        self.assertFalse(bx.open_conversation(999, "Other")[0])
+        self.assertFalse(bx.press_new_chat(999))
+
+    def test_user_taking_over_pair_initialization_never_binds_their_chat(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.ensure_main_window_silent = mock.Mock(return_value=(True, False))
+        bx.press_new_chat = bx.ensure_task_mode = mock.Mock(return_value=True)
+        bx.write_prompt_and_submit = mock.Mock(return_value=(True, "ok"))
+        bx.is_frontmost = mock.Mock(side_effect=[False, True])
+        bx.poll_conversation = mock.Mock(side_effect=AssertionError("read user's conversation"))
+        bx.rename_conversation = mock.Mock()
+        with mock.patch.object(bridge_ax, "DiagnosticLogWatcher"):
+            self.assertFalse(bx.create_task_conversation(999, "pair", "hello")[0])
+        bx.rename_conversation.assert_not_called()
+
     def test_step3_bridge_ax_press_uncertain_vs_not_found(self) -> None:
         bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
         bx.cf = mock.Mock()
@@ -1485,6 +1532,7 @@ class BridgePhase1Tests(unittest.TestCase):
         bx._attr = mock.Mock(side_effect=lambda name: f"attr:{name}")
         bx._cfstr = mock.Mock(side_effect=lambda s: f"cf:{s}")
         bx._app_el = mock.Mock(return_value=101)
+        bx.is_frontmost = mock.Mock(return_value=False)
         bx._find_main_window = mock.Mock(return_value=202)
         bx._find_composer = mock.Mock(return_value=303)
         bx._get_str = mock.Mock(return_value="Prompt body")
@@ -1509,6 +1557,31 @@ class BridgePhase1Tests(unittest.TestCase):
         self.assertFalse(ok2)
         self.assertEqual(r2, "send_button_not_found_or_disabled")
         self.assertEqual(bx.perform_action.call_count, 0)
+
+        # A foreground window is unavailable for automation, even with a matching title.
+        bx._find_element = mock.Mock(return_value=404)
+        bx.perform_action.return_value = -25204
+        bx.is_frontmost.return_value = True
+        bx.ax.AXUIElementSetAttributeValue.reset_mock()
+        ok, reason = bx.write_prompt_and_submit(999, "Prompt body")
+        self.assertFalse(ok)
+        self.assertIn(reason, tb.PRE_SUBMIT_REVERT_REASONS)
+        bx.ax.AXUIElementSetAttributeValue.assert_not_called()
+        bx.perform_action.assert_not_called()
+
+        # The user may switch to Gemini while the send button is becoming enabled.
+        bx.is_frontmost.return_value = False
+
+        def take_foreground(*args, **kwargs):
+            bx.is_frontmost.return_value = True
+            return 404
+
+        bx._find_element.side_effect = take_foreground
+        ok, reason = bx.write_prompt_and_submit(999, "Prompt body")
+        self.assertFalse(ok)
+        self.assertIn(reason, tb.PRE_SUBMIT_REVERT_REASONS)
+        bx.ax.AXUIElementSetAttributeValue.assert_called()
+        bx.perform_action.assert_not_called()
 
     def test_step3_barrier_pause_and_slow_ax_cutover(self) -> None:
         with mock.patch("sys.stdout", new=io.StringIO()):

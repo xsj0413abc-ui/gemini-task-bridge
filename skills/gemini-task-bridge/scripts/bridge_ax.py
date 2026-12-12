@@ -606,6 +606,14 @@ class MacOSAXBridge:
         self._walk(root_el, _visit, skip_outline=False, max_depth=max_depth, max_nodes=40)
         return hit
 
+    def is_frontmost(self, pid: int) -> bool:
+        """Treat a missing or unreadable AXFrontmost as the user being in Gemini."""
+        app_el = self._app_el(pid)
+        try:
+            return self._get_bool(app_el, "AXFrontmost", True)
+        finally:
+            self.cf.CFRelease(app_el)
+
     def is_hidden(self, pid: int) -> bool:
         app_el = self._app_el(pid)
         try:
@@ -651,59 +659,9 @@ class MacOSAXBridge:
         keep_hidden: bool | None = None,
         wait_s: float = 2.5,
     ) -> tuple[bool, bool]:
-        """Ensure Gemini Omnichat AXStandardWindow exists without stealing focus."""
-        if keep_hidden is None:
-            keep_hidden = self.is_hidden(pid)
-        if self.has_usable_main_window(pid):
-            if keep_hidden:
-                self.set_hidden(pid, True)
-            return True, False
-
-        app_el = self._app_el(pid)
-        try:
-            mb = self._copy_attr(app_el, "AXMenuBar")
-            if not mb:
-                return False, False
-            try:
-                file_menu = self._find_element(
-                    mb,
-                    lambda el, r: r == "AXMenuBarItem" and self._get_str(el, "AXTitle").strip().lower() in ("文件", "file"),
-                    skip_outline=False,
-                    max_depth=3,
-                )
-                root = file_menu if file_menu is not None else mb
-                try:
-                    open_item = self._find_element(
-                        root,
-                        lambda el, r: r == "AXMenuItem" and self._get_str(el, "AXTitle").strip().lower() in ("打开应用", "open app"),
-                        skip_outline=False,
-                        max_depth=5,
-                    )
-                    if open_item is None:
-                        return False, False
-                    try:
-                        if self.perform_action(open_item, "AXPress") != 0:
-                            return False, False
-                    finally:
-                        self.cf.CFRelease(open_item)
-                finally:
-                    if file_menu is not None:
-                        self.cf.CFRelease(file_menu)
-            finally:
-                self.cf.CFRelease(mb)
-        finally:
-            self.cf.CFRelease(app_el)
-
-        deadline = time.monotonic() + max(0.3, wait_s)
-        while time.monotonic() < deadline:
-            if keep_hidden:
-                self.set_hidden(pid, True)
-            if self.has_usable_main_window(pid):
-                if keep_hidden:
-                    self.set_hidden(pid, True)
-                return True, True
-            time.sleep(0.05)
-        return False, False
+        """Read-only probe. Keep the legacy arguments and (usable, opened) result."""
+        # File > Open App can activate Gemini even if we immediately re-hide it.
+        return self.has_usable_main_window(pid), False
 
     def _find_sidebar_outline(self, win_el: int) -> int | None:
         return self._find_element(
@@ -1036,6 +994,8 @@ class MacOSAXBridge:
         cur = self.get_window_title(pid)
         if cur == target:
             return True, "already_open"
+        if self.is_frontmost(pid):
+            return False, "no_main_window"
 
         app_el = self._app_el(pid)
         method = ""
@@ -1051,6 +1011,8 @@ class MacOSAXBridge:
                         try:
                             for btn, parsed in btns:
                                 if parsed["title"] == target:
+                                    if self.is_frontmost(pid):
+                                        return False, "no_main_window"
                                     if self.perform_action(btn, "AXPress") == 0:
                                         method = "sidebar"
                                     break
@@ -1061,10 +1023,14 @@ class MacOSAXBridge:
                         self.cf.CFRelease(outline)
 
                 if not method:
+                    if self.is_frontmost(pid):
+                        return False, "no_main_window"
                     if self._press_menubar_conversation(app_el, target):
                         method = "menubar"
 
                 if not method:
+                    if self.is_frontmost(pid):
+                        return False, "no_main_window"
                     if self._search_and_open_conversation(app_el, win, target):
                         method = "search"
             finally:
@@ -1151,6 +1117,13 @@ class MacOSAXBridge:
                 if ta is None:
                     return False, "composer_not_found"
                 try:
+                    # While the user owns the window there is no usable automation
+                    # target. Return a known pre-submit reason so dispatch can retry.
+                    if self.is_frontmost(pid):
+                        return False, "no_main_window"
+                    draft = self._get_str(ta, "AXValue")
+                    if draft.strip() and draft != prompt_text:
+                        return False, "ax_value_verify_failed"
                     self.ax.AXUIElementSetAttributeValue(ta, self._attr("AXFocused"), self._k_true)
                     # Set the text once. Setting AXValue replaces the whole draft, and each extra
                     # text change while Gemini is redrawing can freeze its UI (seen on 1.147).
@@ -1162,8 +1135,7 @@ class MacOSAXBridge:
                     if err != 0:
                         return False, "ax_set_value_failed"
                     actual = self._get_str(ta, "AXValue")
-                    expected_prefix = prompt_text[: min(len(prompt_text), 32)]
-                    if not actual or not actual.startswith(expected_prefix):
+                    if actual != prompt_text:
                         return False, "ax_value_verify_failed"
                 finally:
                     self.cf.CFRelease(ta)
@@ -1176,8 +1148,20 @@ class MacOSAXBridge:
                 while time.monotonic() < btn_deadline:
                     btn = self._find_element(win, self._is_send_button, skip_outline=True, max_depth=14)
                     if btn is not None:
-                        press_attempted = True
                         try:
+                            if self.is_frontmost(pid):
+                                return False, "no_main_window"
+                            current = self._find_composer(win)
+                            if not current:
+                                return False, "composer_not_found"
+                            try:
+                                if self._get_str(current, "AXValue") != prompt_text:
+                                    return False, "ax_value_verify_failed"
+                            finally:
+                                self.cf.CFRelease(current)
+                            if self.is_frontmost(pid):
+                                return False, "no_main_window"
+                            press_attempted = True
                             rc_press = int(self.perform_action(btn, "AXPress"))
                         finally:
                             self.cf.CFRelease(btn)
@@ -1215,6 +1199,8 @@ class MacOSAXBridge:
             self.cf.CFRelease(app_el)
 
     def press_new_chat(self, pid: int, timeout_s: float = 2.0) -> bool:
+        if self.is_frontmost(pid):
+            return False
         app_el = self._app_el(pid)
         try:
             win = self._find_main_window(app_el)
@@ -1236,6 +1222,8 @@ class MacOSAXBridge:
                     )
                     if btn is not None:
                         try:
+                            if self.is_frontmost(pid):
+                                return False
                             if not self._get_bool(btn, "AXEnabled", True):
                                 return True
                             triggered = self.perform_action(btn, "AXPress") == 0
@@ -1245,6 +1233,8 @@ class MacOSAXBridge:
                     self.cf.CFRelease(win)
 
             if not triggered:
+                if win is None or self.is_frontmost(pid):
+                    return False
                 mb = self._copy_attr(app_el, "AXMenuBar")
                 if mb:
                     try:
@@ -1562,6 +1552,8 @@ class MacOSAXBridge:
         """Attempt to rename a Gemini conversation via sidebar context menu."""
         if current_title == new_title:
             return True, current_title
+        if self.is_frontmost(pid):
+            return False, current_title
         app_el = self._app_el(pid)
         try:
             win = self._find_main_window(app_el)
@@ -1683,6 +1675,8 @@ class MacOSAXBridge:
                             )
                             if tf is not None:
                                 try:
+                                    if self.is_frontmost(pid):
+                                        return False, current_title
                                     self.ax.AXUIElementSetAttributeValue(tf, self._attr("AXFocused"), self._k_true)
                                     cf_t = self._cfstr(new_title)
                                     try:
@@ -1706,6 +1700,8 @@ class MacOSAXBridge:
                                 )
                                 if ok_btn is not None:
                                     try:
+                                        if self.is_frontmost(pid):
+                                            return False, current_title
                                         self.perform_action(ok_btn, "AXPress")
                                         renamed = True
                                     finally:
@@ -1846,9 +1842,13 @@ class MacOSAXBridge:
             return False, "no_main_window", ""
         if not self.press_new_chat(pid):
             return False, "new_chat_failed", ""
+        if self.is_frontmost(pid):
+            return False, "gemini_in_use", ""
         if not self.ensure_task_mode(pid):
             return False, "switch_task_mode_failed", ""
         if workspace_path:
+            if self.is_frontmost(pid):
+                return False, "gemini_in_use", ""
             ok_ws, ws_reason = self.attach_workspace_folder(pid, workspace_path)
             if not ok_ws:
                 return False, ws_reason, ""
@@ -1867,6 +1867,8 @@ class MacOSAXBridge:
         actual_title = ""
         last_reply = ""
         while time.monotonic() < deadline:
+            if self.is_frontmost(pid):
+                return False, "gemini_in_use", ""
             s_start, s_done = watcher.read_updates()
             saw_start = saw_start or s_start
             if s_done:
@@ -1891,7 +1893,11 @@ class MacOSAXBridge:
         if not actual_title or actual_title in NEW_CHAT_TITLES:
             return False, "auto_title_not_generated", last_reply
 
+        if self.is_frontmost(pid) or self.get_window_title(pid) != actual_title:
+            return False, "gemini_in_use", ""
         ok_ren, final_title = self.rename_conversation(pid, actual_title, target_title)
+        if self.is_frontmost(pid) or final_title not in (target_title, actual_title):
+            return False, "gemini_in_use", ""
         return True, final_title, ("renamed" if ok_ren else "auto_titled")
 
 

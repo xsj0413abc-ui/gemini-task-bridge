@@ -655,7 +655,7 @@ def _discard(bridge: tb.Bridge, path: Path, reason: str) -> None:
 
 
 def _gemini_task_running(bridge: tb.Bridge, probes: dict[str, Any]) -> bool:
-    """True while a bridge task is in Gemini or a paired chat still shows "In progress".
+    """Leave UI requests pending while the user or a bridge task is using Gemini.
 
     Creating a chat switches Gemini's window and types into it; doing that while another
     chat is generating is what froze Gemini.app 1.147, so creates wait for an idle window.
@@ -666,6 +666,8 @@ def _gemini_task_running(bridge: tb.Bridge, probes: dict[str, Any]) -> bool:
     pid = probes.get("geminiPid")
     if drv is None or not pid or not probes.get("axTrusted") or not probes.get("geminiRunning"):
         return False
+    if drv.is_frontmost(pid):
+        return True
     try:
         convs = drv.list_conversations(pid).get("conversations", [])
         titles = {p.get("geminiTitle") for p in bridge.pairs()["pairs"].values() if isinstance(p, dict)}

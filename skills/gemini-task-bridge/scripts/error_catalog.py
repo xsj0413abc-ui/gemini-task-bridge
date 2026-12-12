@@ -204,6 +204,26 @@ CATALOG: dict[str, dict[str, tuple[str, str]]] = {
             "The prompt was probably refused or read as a question. Rewrite it based on detail and resubmit with a new idempotency_key.",
         ),
     },
+    "gemini_image_failed:gemini_in_use": {
+        "zh": (
+            "Gemini 已切到前台或当前对话已改变，桥接已停止操作。",
+            "先检查 Gemini 中原来的出图对话。已发送的请求可能仍在生成，确认没有发送过再重试。",
+        ),
+        "en": (
+            "Gemini came to the foreground or the conversation changed. The bridge stopped interacting with it.",
+            "Check the original Gemini chat before retrying. A submitted image may still be generating.",
+        ),
+    },
+    "gemini_image_failed:no_main_window": {
+        "zh": (
+            "没有可用的 Gemini 主窗口，桥接不会主动打开窗口。",
+            "打开 Gemini 主窗口，切回其他应用，再重试这次请求。",
+        ),
+        "en": (
+            "The Gemini main window is unavailable. The bridge will not open it automatically.",
+            "Open the Gemini main window, switch to another application, then retry this request.",
+        ),
+    },
     "gemini_image_failed": {
         "zh": (
             "在 Gemini 对话模式里出图失败（括号内是失败的步骤）。",

@@ -5,7 +5,7 @@ license: MIT
 metadata:
   short-description: Unofficial macOS bridge to Gemini Desktop Task mode for Claude Code, Codex, Antigravity, and T3 Code
   platform: macos
-  version: "2.3.1"
+  version: "2.3.2"
 ---
 
 # Gemini Task Bridge (`gemini-task-bridge`)
@@ -119,7 +119,9 @@ Use this for pictures. Do **not** ask a Task pair to draw: Task mode can make an
   ```
 - Output: about 1530×2720 for 9:16 and 1752×2336 for 3:4, JPEG, with Google's C2PA Content Credentials. If Gemini draws several images, they are saved as `<name>-1`, `<name>-2`, …; existing files are never overwritten.
 - Each job opens a new Gemini chat (it stays in Gemini's sidebar). Typical time is 20–90 s plus queue time: image jobs and tasks share one Gemini window, and an image job starts only while no task is running.
-- Runs entirely in the background through Accessibility: Gemini is not activated and the clipboard is untouched. The system file panel appears once per job (all references are picked together) and once per saved image, each pushed into the bottom-left screen corner; a thin sliver stays visible for about a second. References are attached in the order given, and the job refuses to send if the composer holds anything else. File handling happens in the calling process (your agent), not the daemon, because macOS keeps the daemon out of Downloads/Desktop: references are copied briefly into `~/Downloads` as `gemini-ref-*`, Gemini saves its originals there as `gemini-out-*`, and the result call moves them into `out_dir`. So `out_dir` can be any folder your agent can write to, and the files only appear once you call `gemini_image_generate` / `gemini_image_wait` (or `image request`) and it returns `files`.
+- Keep the Gemini main window open and switch to another app. Image jobs, new pairs and task dispatch wait while Gemini is frontmost. A closed window is never opened automatically. If Gemini was hidden, file panels can make it visible. The bridge restores hiding after the panel closes if Gemini remains in the background. Menus and file panels may still flash over another app. The clipboard is untouched.
+- Reference images are usually picked in one panel. The bridge verifies order and can retry one file at a time. It refuses to send if the composer holds anything else. The caller stages `gemini-ref-*` files in `~/Downloads`, and Gemini saves `gemini-out-*` originals there. The caller moves them into `out_dir` when `gemini_image_generate` / `gemini_image_wait` (or `image request`) returns `files`.
+- On `gemini_image_failed:gemini_in_use`, check the original Gemini chat before retrying. Switching to another chat during generation can interrupt retrieval. Avoid submitting the same prompt twice. For `gemini_image_failed:no_main_window`, open the main window and switch back to your other app before retrying.
 - `no_image_generated` means Gemini answered in text and nothing appeared for 60 s (the reply and the Gemini chat title are in `detail`): rewrite the prompt, and check that chat in Gemini in case the image arrived late. `attachment_count_mismatch` / `composer_not_clean` mean the job refused to send because of foreign attachments: retry once. `gemini_image_failed:<step>` names the UI step that failed; retry once, and report the step if it repeats (Gemini's UI may have changed).
 
 ---

@@ -585,6 +585,38 @@ class ControlPlaneTests(unittest.TestCase):
     def _delivered(self, rid):
         return cp.deliver_image(self.client, self._result(rid))
 
+    def test_task_dispatch_waits_without_cooldown_when_gemini_is_frontmost(self):
+        self._seed_pair("regular")
+        self.daemon.submit_task(pair_id="regular", message="work", task_id="regular-task")
+        self.ax.frontmost = True
+        self.daemon.process_inbox(self.cfg, self.ax.system_probes())
+        self.assertFalse(self.ax.injected_prompts)
+        self.assertFalse(self.daemon._dispatch_cooldown)
+        self.ax.frontmost = False
+        self.daemon.process_inbox(self.cfg, self.ax.system_probes())
+        self.assertEqual(len(self.ax.injected_prompts), 1)
+
+    def test_ui_requests_wait_while_user_is_in_gemini(self):
+        downloads, ref = self._image_env()
+        self.ax.frontmost = True
+        image = self._image(refs=[str(ref)])
+        create = self._submit()
+        listing = cp.submit(self.client, self.cfg, "list_chats", {}, via="cli")["requestId"]
+        self.daemon.scan()
+        self.assertEqual(self._result(listing)["status"], "ok")
+        self.assertEqual(self._result(image)["status"], "pending")
+        self.assertEqual(self._result(create)["status"], "pending")
+        self.assertEqual(len(list(downloads.glob("gemini-ref-*"))), 1)
+        self.assertFalse(getattr(self.ax, "image_jobs", []))
+        self.assertFalse(self.ax.injected_prompts)
+        self.ax.frontmost = False
+        self.daemon.scan()
+        self.daemon.scan()
+        self.assertEqual(self._delivered(image)["status"], "ok")
+        self.assertEqual(self._result(create)["status"], "ok")
+        self.assertEqual(len(self.ax.image_jobs), 1)
+        self.assertEqual(len(self.ax.injected_prompts), 1)
+
     def test_image_job_waits_for_running_task_then_delivers_files(self):
         downloads, ref = self._image_env()
         self._seed_pair("busy")
