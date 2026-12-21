@@ -1523,6 +1523,261 @@ class BridgePhase1Tests(unittest.TestCase):
             self.assertFalse(bx.create_task_conversation(999, "pair", "hello")[0])
         bx.rename_conversation.assert_not_called()
 
+    def test_rename_conversation_dismisses_dialog_and_restores_focus_on_self_activation(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        bx.ax = mock.Mock()
+        bx._k_true = object()
+        bx._attr = mock.Mock(side_effect=lambda name: f"attr:{name}")
+        bx._cfstr = mock.Mock(side_effect=lambda s: f"cf:{s}")
+        bx._app_el = mock.Mock(return_value=101)
+        bx._find_main_window = mock.Mock(return_value=202)
+        bx._ensure_sidebar_open = mock.Mock(return_value=303)
+        bx._iter_sidebar_buttons = mock.Mock(return_value=[(404, {"title": "Auto Title"})])
+        bx._frontmost_pid = mock.Mock(return_value=87987)
+        bx.is_hidden = mock.Mock(return_value=False)
+        bx.set_hidden = mock.Mock(return_value=True)
+        bx.get_window_title = mock.Mock(return_value="Auto Title")
+
+        state = {"frontmost": False, "sheet_open": False}
+        bx.is_frontmost = mock.Mock(side_effect=lambda _pid: state["frontmost"])
+
+        def activate_pid(target_pid: int) -> bool:
+            if target_pid == 87987:
+                state["frontmost"] = False
+                return True
+            return False
+
+        bx._activate_pid = mock.Mock(side_effect=activate_pid)
+        bx._activate_pid_appkit = mock.Mock(return_value=False)
+        bx._collect_rename_dialogs = mock.Mock(
+            side_effect=lambda _app, _win: [707] if state["sheet_open"] else []
+        )
+
+        # Element handles: menu=505, rename_item=606, sheet=707, cancel_btn=808
+        def find_el(root: int, pred, **_kwargs):
+            if root == 404:
+                return 505
+            if root == 505:
+                return 606
+            if root == 707:
+                return 808
+            return None
+
+        bx._find_element = mock.Mock(side_effect=find_el)
+
+        def perform(el: int, action: str) -> int:
+            if el == 606 and action == "AXPress":
+                # Gemini activates itself when opening its rename sheet on a visible window.
+                state["frontmost"] = True
+                state["sheet_open"] = True
+                return 0
+            if el == 808 and action == "AXPress":
+                state["sheet_open"] = False
+                return 0
+            return 0
+
+        bx.perform_action = mock.Mock(side_effect=perform)
+
+        with mock.patch.object(bridge_ax.time, "sleep"):
+            ok, title = bx.rename_conversation(999, "Auto Title", "Target Title")
+
+        self.assertFalse(ok)
+        self.assertEqual(title, "Auto Title")
+        self.assertFalse(state["sheet_open"])
+        self.assertFalse(state["frontmost"])
+        bx.perform_action.assert_any_call(808, "AXPress")
+        bx.ax.AXUIElementSetAttributeValue.assert_not_called()
+        bx._activate_pid.assert_called_once_with(87987)
+        bx.set_hidden.assert_not_called()
+
+    def test_rename_conversation_re_hides_when_previously_hidden(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        bx.ax = mock.Mock()
+        bx._app_el = mock.Mock(return_value=101)
+        bx._find_main_window = mock.Mock(return_value=202)
+        bx._ensure_sidebar_open = mock.Mock(return_value=303)
+        bx._iter_sidebar_buttons = mock.Mock(return_value=[(404, {"title": "Auto Title"})])
+        bx._frontmost_pid = mock.Mock(return_value=87987)
+        bx.get_window_title = mock.Mock(return_value="Auto Title")
+
+        state = {"frontmost": False, "hidden": True, "sheet_open": False}
+        bx.is_frontmost = mock.Mock(side_effect=lambda _pid: state["frontmost"])
+        bx.is_hidden = mock.Mock(side_effect=lambda _pid: state["hidden"])
+
+        def set_hidden(_pid: int, hidden: bool) -> bool:
+            state["hidden"] = hidden
+            if hidden:
+                state["frontmost"] = False
+            return True
+
+        bx.set_hidden = mock.Mock(side_effect=set_hidden)
+        bx._activate_pid = mock.Mock(side_effect=lambda _p: (state.__setitem__("frontmost", False) or True))
+        bx._activate_pid_appkit = mock.Mock(return_value=False)
+        bx._collect_rename_dialogs = mock.Mock(
+            side_effect=lambda _app, _win: [707] if state["sheet_open"] else []
+        )
+        bx._find_element = mock.Mock(side_effect=lambda root, _p, **_kw: {404: 505, 505: 606, 707: 808}.get(root))
+
+        def perform(el: int, action: str) -> int:
+            if el == 606 and action == "AXPress":
+                state["frontmost"] = True
+                state["hidden"] = False
+                state["sheet_open"] = True
+            elif el == 808 and action == "AXPress":
+                state["sheet_open"] = False
+            return 0
+
+        bx.perform_action = mock.Mock(side_effect=perform)
+
+        with mock.patch.object(bridge_ax.time, "sleep"):
+            ok, title = bx.rename_conversation(999, "Auto Title", "Target Title")
+
+        self.assertFalse(ok)
+        self.assertEqual(title, "Auto Title")
+        self.assertTrue(state["hidden"])
+        bx.set_hidden.assert_called_with(999, True)
+
+    def test_rename_conversation_cancels_menu_without_stealing_focus_if_user_takes_over_before_press(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.cf = mock.Mock()
+        bx.ax = mock.Mock()
+        bx._app_el = mock.Mock(return_value=101)
+        bx._find_main_window = mock.Mock(return_value=202)
+        bx._ensure_sidebar_open = mock.Mock(return_value=303)
+        bx._iter_sidebar_buttons = mock.Mock(return_value=[(404, {"title": "Auto Title"})])
+        bx._activate_pid = mock.Mock()
+        bx.set_hidden = mock.Mock()
+
+        # Entry check False -> user activates Gemini before Rename menu item is pressed.
+        bx.is_frontmost = mock.Mock(side_effect=[False, True])
+        bx._find_element = mock.Mock(side_effect=lambda root, _p, **_kw: {404: 505, 505: 606}.get(root))
+        bx.perform_action = mock.Mock(return_value=0)
+
+        with mock.patch.object(bridge_ax.time, "sleep"):
+            ok, title = bx.rename_conversation(999, "Auto Title", "Target Title")
+
+        self.assertFalse(ok)
+        self.assertEqual(title, "Auto Title")
+        bx.perform_action.assert_any_call(505, "AXCancel")
+        self.assertNotIn(mock.call(606, "AXPress"), bx.perform_action.call_args_list)
+        bx._activate_pid.assert_not_called()
+        bx.set_hidden.assert_not_called()
+
+    def test_create_task_conversation_degrades_to_auto_titled_after_rename_self_activation(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.ensure_main_window_silent = mock.Mock(return_value=(True, False))
+        bx.press_new_chat = bx.ensure_task_mode = mock.Mock(return_value=True)
+        bx.write_prompt_and_submit = mock.Mock(return_value=(True, "ok"))
+
+        state = {"frontmost": False, "title": "Auto Title"}
+        bx.is_frontmost = mock.Mock(side_effect=lambda _pid: state["frontmost"])
+        bx.get_window_title = mock.Mock(side_effect=lambda _pid: state["title"])
+        bx.poll_conversation = mock.Mock(return_value={
+            "window_title": "Auto Title",
+            "busy": False,
+            "has_copy_button": True,
+            "confirmation_card": None,
+            "text": "READY",
+        })
+
+        def rename_self_activates(_pid: int, cur: str, _target: str) -> tuple[bool, str]:
+            # Even if Gemini remained frontmost after rename aborted, our chat is still active.
+            state["frontmost"] = True
+            return False, cur
+
+        bx.rename_conversation = mock.Mock(side_effect=rename_self_activates)
+
+        fake_watcher = mock.Mock()
+        fake_watcher.read_updates.return_value = (True, True)
+        ticks = iter([0.0, 0.1, 0.2, 1.5, 1.6])
+        with (
+            mock.patch.object(bridge_ax, "DiagnosticLogWatcher", return_value=fake_watcher),
+            mock.patch.object(bridge_ax.time, "monotonic", side_effect=lambda: next(ticks)),
+            mock.patch.object(bridge_ax.time, "sleep"),
+        ):
+            ok, title, mode = bx.create_task_conversation(999, "Target Title", "hello")
+
+        self.assertTrue(ok)
+        self.assertEqual(title, "Auto Title")
+        self.assertEqual(mode, "auto_titled")
+
+    def test_create_task_conversation_rejects_when_user_switches_chat_during_rename(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.ensure_main_window_silent = mock.Mock(return_value=(True, False))
+        bx.press_new_chat = bx.ensure_task_mode = mock.Mock(return_value=True)
+        bx.write_prompt_and_submit = mock.Mock(return_value=(True, "ok"))
+
+        state = {"frontmost": False, "title": "Auto Title"}
+        bx.is_frontmost = mock.Mock(side_effect=lambda _pid: state["frontmost"])
+        bx.get_window_title = mock.Mock(side_effect=lambda _pid: state["title"])
+        bx.poll_conversation = mock.Mock(return_value={
+            "window_title": "Auto Title",
+            "busy": False,
+            "has_copy_button": True,
+            "confirmation_card": None,
+            "text": "READY",
+        })
+
+        def user_switches_chat(_pid: int, cur: str, _target: str) -> tuple[bool, str]:
+            state["frontmost"] = True
+            state["title"] = "User Personal Chat"
+            return False, cur
+
+        bx.rename_conversation = mock.Mock(side_effect=user_switches_chat)
+
+        fake_watcher = mock.Mock()
+        fake_watcher.read_updates.return_value = (True, True)
+        ticks = iter([0.0, 0.1, 0.2, 1.5, 1.6])
+        with (
+            mock.patch.object(bridge_ax, "DiagnosticLogWatcher", return_value=fake_watcher),
+            mock.patch.object(bridge_ax.time, "monotonic", side_effect=lambda: next(ticks)),
+            mock.patch.object(bridge_ax.time, "sleep"),
+        ):
+            ok, reason, mode = bx.create_task_conversation(999, "Target Title", "hello")
+
+        self.assertFalse(ok)
+        self.assertEqual(reason, "gemini_in_use")
+        self.assertEqual(mode, "")
+
+    def test_create_task_conversation_accepts_late_rename_completion(self) -> None:
+        bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
+        bx.ensure_main_window_silent = mock.Mock(return_value=(True, False))
+        bx.press_new_chat = bx.ensure_task_mode = mock.Mock(return_value=True)
+        bx.write_prompt_and_submit = mock.Mock(return_value=(True, "ok"))
+
+        state = {"title": "Auto Title"}
+        bx.is_frontmost = mock.Mock(return_value=False)
+        bx.get_window_title = mock.Mock(side_effect=lambda _pid: state["title"])
+        bx.poll_conversation = mock.Mock(return_value={
+            "window_title": "Auto Title",
+            "busy": False,
+            "has_copy_button": True,
+            "confirmation_card": None,
+            "text": "READY",
+        })
+
+        def rename_finishes_late(_pid: int, cur: str, target: str) -> tuple[bool, str]:
+            state["title"] = target
+            return False, cur
+
+        bx.rename_conversation = mock.Mock(side_effect=rename_finishes_late)
+
+        fake_watcher = mock.Mock()
+        fake_watcher.read_updates.return_value = (True, True)
+        ticks = iter([0.0, 0.1, 0.2, 1.5, 1.6])
+        with (
+            mock.patch.object(bridge_ax, "DiagnosticLogWatcher", return_value=fake_watcher),
+            mock.patch.object(bridge_ax.time, "monotonic", side_effect=lambda: next(ticks)),
+            mock.patch.object(bridge_ax.time, "sleep"),
+        ):
+            ok, title, mode = bx.create_task_conversation(999, "Target Title", "hello")
+
+        self.assertTrue(ok)
+        self.assertEqual(title, "Target Title")
+        self.assertEqual(mode, "renamed")
+
     def test_step3_bridge_ax_press_uncertain_vs_not_found(self) -> None:
         bx = bridge_ax.MacOSAXBridge.__new__(bridge_ax.MacOSAXBridge)
         bx.cf = mock.Mock()

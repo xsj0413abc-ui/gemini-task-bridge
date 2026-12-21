@@ -101,6 +101,14 @@ When creating a new Task conversation, `Gemini.app` automatically attaches its d
 **If creation fails with `workspace_not_bookmarked_in_gemini`**:
 `Gemini.app` only lists folders it has opened at least once via the native macOS folder picker. Open `Gemini.app`, start a temporary Task chat, click **Folders → Add new folder...**, select the workspace directory once, then re-run `gemini_pair_init` / `pair init`.
 
+### Rename Sheet Self-Activation & Modal-Dialog Protection
+
+After sending the initialization prompt and waiting for Gemini's reply and auto-generated title to settle, `create_task_conversation` attempts to rename the chat via the sidebar context menu (`AXShowMenu` → `AXPress("Rename")`).
+
+- **macOS behavior on visible windows:** When `Gemini.app`'s main window is visible (not fully occluded by another window), pressing **Rename** can cause `Gemini.app` itself to invoke `SetFrontProcessWithInfo` and become frontmost before presenting its rename sheet. (When the main window is fully occluded, macOS `WindowServer` denies that self-activation request.)
+- **Why unhandled modals stall the entire queue:** Leaving an unconfirmed rename sheet open while `Gemini.app` stays frontmost creates a double block—foreground protection pauses all subsequent `gemini_send` dispatches and control requests (`AXFrontmost == true`), and the modal sheet blocks main-window UI interaction even if you switch focus back to another app.
+- **Automatic cleanup & `auto_titled` fallback:** Before pressing **Rename**, `bridge_ax.py` re-checks `is_frontmost(pid)` (aborting and cancelling the context menu if the user already switched to Gemini) and records the prior foreground app PID and hidden state. If our **Rename** action triggers self-activation, the bridge cancels/dismisses the rename sheet or dialog, restores focus to the prior foreground app (and re-hides Gemini if it was previously hidden), and—provided the window is still on the newly created chat—binds Gemini's auto-generated title (`titleMode: "auto_titled"`) rather than failing with `gemini_in_use` or leaving an orphaned sidebar chat.
+
 ---
 
 ## 6. Troubleshooting Playbooks
@@ -119,6 +127,11 @@ All v2.2 CLI and MCP errors return `{"ok": false, "error": "<code>", "message": 
 ### `control_request_unconfirmed`
 - The daemon crashed or restarted while `create_pair` was `in_flight` and could not prove whether `Gemini.app` finished creating the conversation.
 - Open `Gemini.app` and check the sidebar: if the chat exists, bind it with `gemini-task-bridge pair add --id <id> --adapter local --gemini-title "<title>"`; otherwise retry creation with a fresh `--idempotency-key`. Never blindly auto-retry without checking.
+
+### `gemini_init_failed:gemini_in_use`
+- `Gemini.app` became frontmost or navigated away from the new conversation before pair creation finished.
+- Check the `Gemini.app` sidebar first: if the chat already exists, bind it with `gemini-task-bridge pair add --id <id> --adapter local --gemini-title "<title>"`; otherwise keep `Gemini.app` open in the background while another app has focus and retry.
+- If an unconfirmed **Rename** sheet/dialog was left open on screen, the running daemon is likely using pre-fix scripts in `~/.local/share/gemini-task-bridge/`: dismiss the dialog, switch focus away from Gemini, and update the installed daemon via `bash skills/gemini-task-bridge/scripts/install.sh --no-open && gemini-task-bridge service restart`.
 
 ### `pair_limit_reached`
 - The MCP scope already owns 10 enabled pairs (`ownerScope == scope`).

@@ -84,7 +84,7 @@ gemini-task-bridge pair init --id "t3_reviewer" --adapter t3 \
 gemini-task-bridge pair request "<requestId>" --wait 60 --json
 ```
 
-While another task is running in Gemini, `gemini_pair_init` returns `pending`; call it again with the same params (same idempotency key) and it creates the chat once Gemini is idle.
+While another task is running in Gemini, `gemini_pair_init` returns `pending`; call it again with the same params (same idempotency key) and it creates the chat once Gemini is idle. After creating the chat and capturing Gemini's generated title, the bridge attempts a sidebar rename (`titleMode: "renamed"`). If pressing Rename on a visible Gemini window causes `Gemini.app` itself to jump to the foreground, the bridge dismisses the rename sheet, restores the prior foreground app (and hidden state if applicable), and binds the generated title (`titleMode: "auto_titled"`) instead of stranding a modal dialog or orphan chat.
 
 On `workspace_not_bookmarked_in_gemini`, ask the user to select that folder once via **Folders → Add new folder...** in `Gemini.app`, then retry.
 
@@ -152,6 +152,7 @@ Every v2.2 CLI and MCP error returns `error`, `message`, and `fix` (localized vi
 | `control_plane_unavailable` | Daemon stopped/stale or pre-v2.2 | Run `doctor` and follow `next`. |
 | `control_request_timeout` (exit `3`) | Control op still running | Re-call `gemini_pair_init` with same params or run `pair request <requestId> --wait 60 --json`. |
 | `control_request_unconfirmed` | Daemon crashed mid-create | Check `Gemini.app` sidebar; bind with `pair add` if present, else retry with a new key. |
+| `gemini_init_failed:gemini_in_use` | Gemini came to the foreground or switched chats during pair creation | Check the `Gemini.app` sidebar before retrying to avoid duplicate chats; keep `Gemini.app` open in the background. If an older daemon left a rename modal open, dismiss it and refresh via `install.sh --no-open` + `service restart`. |
 | `pair_limit_reached` | Scope reached 10 enabled pairs | Reuse an existing pair or remove one (`pair remove <id>`). |
 | `invalid_mcp_scope` | Invalid `--scope` format | Fix `--scope` (`^[a-z0-9][a-z0-9_-]{0,31}$`) in host MCP config and start a new session. |
 | `conflicting_launchagent_for_root` | Another LaunchAgent uses this root | `launchctl bootout` + remove old plist, or set `GEMINI_TASK_BRIDGE_LABEL=<existing>`. |

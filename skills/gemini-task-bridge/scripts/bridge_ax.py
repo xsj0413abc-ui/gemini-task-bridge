@@ -25,6 +25,23 @@ SIDEBAR_STATIC_LABELS = frozenset({
 # kAXErrorCannotComplete: the target app did not answer within the messaging timeout.
 _AX_ERROR_CANNOT_COMPLETE = -25204
 
+_RENAME_DIALOG_TITLES = frozenset({
+    "重命名此对话", "重命名此任务", "Rename this chat", "Rename this task",
+})
+_RENAME_CONFIRM_LABELS = frozenset({
+    "确认", "确定", "保存", "Confirm", "OK", "Save",
+})
+_RENAME_CANCEL_LABELS = frozenset({
+    "取消", "Cancel",
+})
+_RENAME_CANCEL_IDS = frozenset({
+    "CancelButton", "cancel-button", "cancel_button",
+})
+
+
+class _ProcessSerialNumber(ctypes.Structure):
+    _fields_ = [("highLongOfPSN", ctypes.c_uint32), ("lowLongOfPSN", ctypes.c_uint32)]
+
 CHROME_TEXTS = frozenset({
     "Gemini 是 AI，可能会出错。",
     "Gemini is AI and can make mistakes.",
@@ -217,6 +234,11 @@ def _load_frameworks() -> tuple[Any, Any, Any]:
     ax.AXUIElementCopyActionNames.restype = ctypes.c_int32
     ax.AXUIElementPerformAction.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     ax.AXUIElementPerformAction.restype = ctypes.c_int32
+    if hasattr(ax, "GetFrontProcess") and hasattr(ax, "GetProcessPID"):
+        ax.GetFrontProcess.argtypes = [ctypes.POINTER(_ProcessSerialNumber)]
+        ax.GetFrontProcess.restype = ctypes.c_int32
+        ax.GetProcessPID.argtypes = [ctypes.POINTER(_ProcessSerialNumber), ctypes.POINTER(ctypes.c_int32)]
+        ax.GetProcessPID.restype = ctypes.c_int32
 
     if cg is not None and hasattr(cg, "CGSessionCopyCurrentDictionary"):
         cg.CGSessionCopyCurrentDictionary.argtypes = []
@@ -628,6 +650,61 @@ class MacOSAXBridge:
             return int(self.ax.AXUIElementSetAttributeValue(app_el, self._attr("AXHidden"), flag)) == 0
         finally:
             self.cf.CFRelease(app_el)
+
+    def _frontmost_pid(self) -> int | None:
+        """Return the current frontmost macOS application PID, or None if unavailable."""
+        ax = getattr(self, "ax", None)
+        if ax is None or not hasattr(ax, "GetFrontProcess") or not hasattr(ax, "GetProcessPID"):
+            return None
+        try:
+            psn = _ProcessSerialNumber()
+            if int(ax.GetFrontProcess(ctypes.byref(psn))) != 0:
+                return None
+            front_pid = ctypes.c_int32(0)
+            if int(ax.GetProcessPID(ctypes.byref(psn), ctypes.byref(front_pid))) != 0:
+                return None
+            return int(front_pid.value) if front_pid.value > 0 else None
+        except Exception:
+            return None
+
+    def _activate_pid_appkit(self, target_pid: int) -> bool:
+        """Fallback activation via NSRunningApplication when AXFrontmost did not take effect."""
+        if not target_pid or target_pid <= 0 or sys.platform != "darwin":
+            return False
+        try:
+            objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
+            ctypes.cdll.LoadLibrary("/System/Library/Frameworks/AppKit.framework/AppKit")
+            objc.objc_getClass.argtypes = [ctypes.c_char_p]
+            objc.objc_getClass.restype = ctypes.c_void_p
+            objc.sel_registerName.argtypes = [ctypes.c_char_p]
+            objc.sel_registerName.restype = ctypes.c_void_p
+            msg_pid = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32)(
+                ("objc_msgSend", objc)
+            )
+            msg_opt = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong)(
+                ("objc_msgSend", objc)
+            )
+            ra_cls = objc.objc_getClass(b"NSRunningApplication")
+            ra = msg_pid(ra_cls, objc.sel_registerName(b"runningApplicationWithProcessIdentifier:"), int(target_pid))
+            if not ra:
+                return False
+            return bool(msg_opt(ra, objc.sel_registerName(b"activateWithOptions:"), 2))
+        except Exception:
+            return False
+
+    def _activate_pid(self, target_pid: int) -> bool:
+        """Best-effort restore of focus to a previously frontmost application."""
+        if not target_pid or target_pid <= 0:
+            return False
+        app_el = self._app_el(target_pid)
+        try:
+            if int(self.ax.AXUIElementSetAttributeValue(app_el, self._attr("AXFrontmost"), self._k_true)) == 0:
+                return True
+        except Exception:
+            pass
+        finally:
+            self.cf.CFRelease(app_el)
+        return self._activate_pid_appkit(target_pid)
 
     def has_usable_main_window(self, pid: int) -> bool:
         app_el = self._app_el(pid)
@@ -1548,6 +1625,134 @@ class MacOSAXBridge:
         finally:
             self.cf.CFRelease(app_el)
 
+    def _collect_rename_dialogs(self, app_el: int, win: int) -> list[int]:
+        """Collect retained handles to open rename sheets or dialog windows on Gemini."""
+        containers: list[int] = []
+        sheets = self._copy_attr(win, "AXSheets")
+        if sheets:
+            try:
+                if self.cf.CFGetTypeID(sheets) == self.cf.CFArrayGetTypeID():
+                    for i in range(int(self.cf.CFArrayGetCount(sheets))):
+                        s = int(self.cf.CFArrayGetValueAtIndex(sheets, i))
+                        self.cf.CFRetain(s)
+                        containers.append(s)
+            finally:
+                self.cf.CFRelease(sheets)
+        wins_ref = self._copy_attr(app_el, "AXWindows")
+        if wins_ref:
+            try:
+                if self.cf.CFGetTypeID(wins_ref) == self.cf.CFArrayGetTypeID():
+                    for i in range(int(self.cf.CFArrayGetCount(wins_ref))):
+                        w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
+                        if w == win or w in containers:
+                            continue
+                        w_title = self._get_str(w, "AXTitle").strip()
+                        if w_title in _RENAME_DIALOG_TITLES or (
+                            self._get_str(w, "AXSubrole") == "AXDialog" and not self._is_minichat_window(w)
+                        ):
+                            self.cf.CFRetain(w)
+                            containers.append(w)
+            finally:
+                self.cf.CFRelease(wins_ref)
+        return containers
+
+    def _dismiss_rename_dialog(self, container: int, win: int, tf: int | None = None) -> bool:
+        """Best-effort dismissal of a rename sheet/dialog we just triggered."""
+        is_dedicated = container != win
+        cancel_btn = self._find_element(
+            container,
+            lambda el, r: (
+                r == "AXButton"
+                and (
+                    self._get_str(el, "AXTitle").strip() in _RENAME_CANCEL_LABELS
+                    or self._get_str(el, "AXDescription").strip() in _RENAME_CANCEL_LABELS
+                    or self._get_str(el, "AXIdentifier").strip() in _RENAME_CANCEL_IDS
+                    or (
+                        is_dedicated
+                        and self._get_str(el, "AXIdentifier").strip() == "action-button-2"
+                        and self._get_str(el, "AXTitle").strip() not in _RENAME_CONFIRM_LABELS
+                        and self._get_str(el, "AXDescription").strip() not in _RENAME_CONFIRM_LABELS
+                    )
+                )
+            ),
+            skip_outline=(not is_dedicated),
+            max_depth=14,
+        )
+        if cancel_btn is not None:
+            try:
+                if self.perform_action(cancel_btn, "AXPress") == 0:
+                    return True
+            finally:
+                self.cf.CFRelease(cancel_btn)
+        if is_dedicated and self.perform_action(container, "AXCancel") == 0:
+            return True
+        if tf is not None and self.perform_action(tf, "AXCancel") == 0:
+            return True
+        return False
+
+    def _wait_rename_dialogs_closed(self, app_el: int, win: int, timeout_s: float = 0.8) -> bool:
+        deadline = time.monotonic() + max(0.1, timeout_s)
+        while time.monotonic() < deadline:
+            dialogs = self._collect_rename_dialogs(app_el, win)
+            if not dialogs:
+                return True
+            for d in dialogs:
+                self.cf.CFRelease(d)
+            time.sleep(0.05)
+        dialogs = self._collect_rename_dialogs(app_el, win)
+        for d in dialogs:
+            self.cf.CFRelease(d)
+        return not dialogs
+
+    def _dismiss_lingering_rename_dialogs(self, app_el: int, win: int) -> bool:
+        dialogs = self._collect_rename_dialogs(app_el, win)
+        if not dialogs:
+            return False
+        dismissed = False
+        try:
+            for d in dialogs:
+                if self._dismiss_rename_dialog(d, win):
+                    dismissed = True
+        finally:
+            for d in dialogs:
+                self.cf.CFRelease(d)
+        if dismissed:
+            self._wait_rename_dialogs_closed(app_el, win, timeout_s=0.8)
+        return dismissed
+
+    def _restore_background_after_rename(
+        self,
+        pid: int,
+        app_el: int,
+        win: int,
+        prev_front_pid: int | None,
+        was_hidden: bool,
+        *,
+        dismiss_open: bool,
+        already_dismissed: bool = False,
+    ) -> None:
+        """Clean up a rename dialog and focus jump triggered by our own AXPress('Rename')."""
+        if dismiss_open:
+            if not already_dismissed or not self._wait_rename_dialogs_closed(app_el, win, timeout_s=0.4):
+                self._dismiss_lingering_rename_dialogs(app_el, win)
+        else:
+            self._wait_rename_dialogs_closed(app_el, win, timeout_s=0.6)
+
+        if self.is_frontmost(pid):
+            if prev_front_pid and prev_front_pid != pid:
+                if self._activate_pid(prev_front_pid):
+                    wait_end = time.monotonic() + 0.35
+                    while time.monotonic() < wait_end and self.is_frontmost(pid):
+                        time.sleep(0.05)
+                if self.is_frontmost(pid) and self._activate_pid_appkit(prev_front_pid):
+                    wait_end = time.monotonic() + 0.35
+                    while time.monotonic() < wait_end and self.is_frontmost(pid):
+                        time.sleep(0.05)
+            if was_hidden and self.is_frontmost(pid):
+                self.set_hidden(pid, True)
+        if was_hidden and not self.is_frontmost(pid) and not self.is_hidden(pid):
+            self.set_hidden(pid, True)
+
     def rename_conversation(self, pid: int, current_title: str, new_title: str) -> tuple[bool, str]:
         """Attempt to rename a Gemini conversation via sidebar context menu."""
         if current_title == new_title:
@@ -1589,6 +1794,9 @@ class MacOSAXBridge:
                     finally:
                         self.cf.CFRelease(target_btn)
 
+                triggered_rename_dialog = False
+                was_hidden = False
+                prev_front_pid: int | None = None
                 self.cf.CFRetain(target_btn)
                 try:
                     threading.Thread(target=_open_ctx, daemon=True).start()
@@ -1627,8 +1835,19 @@ class MacOSAXBridge:
                         return False, current_title
 
                     try:
+                        if self.is_frontmost(pid):
+                            if menu_el is not None:
+                                try:
+                                    self.perform_action(menu_el, "AXCancel")
+                                except Exception:
+                                    pass
+                            return False, current_title
+                        was_hidden = self.is_hidden(pid)
+                        front_pid = self._frontmost_pid()
+                        prev_front_pid = front_pid if (front_pid and front_pid != pid) else None
                         if self.perform_action(rename_item, "AXPress") != 0:
                             return False, current_title
+                        triggered_rename_dialog = True
                     finally:
                         self.cf.CFRelease(rename_item)
                         if menu_el is not None:
@@ -1636,82 +1855,117 @@ class MacOSAXBridge:
                 finally:
                     self.cf.CFRelease(target_btn)
 
-                # Wait for rename sheet/dialog and submit new title
+                # Wait for rename sheet/dialog and submit new title.
+                # On macOS, pressing Rename on a visible Gemini window can cause Gemini
+                # itself to call SetFrontProcessWithInfo before showing its rename sheet;
+                # dismiss our sheet and restore prior focus instead of stranding a modal.
                 dlg_deadline = time.monotonic() + 1.5
                 renamed = False
-                while time.monotonic() < dlg_deadline:
-                    # Check AXSheets on win or any AXDialog window
-                    containers: list[int] = []
-                    sheets = self._copy_attr(win, "AXSheets")
-                    if sheets and self.cf.CFGetTypeID(sheets) == self.cf.CFArrayGetTypeID():
-                        for i in range(int(self.cf.CFArrayGetCount(sheets))):
-                            s = int(self.cf.CFArrayGetValueAtIndex(sheets, i))
-                            self.cf.CFRetain(s)
-                            containers.append(s)
-                    if sheets:
-                        self.cf.CFRelease(sheets)
-                    wins_ref = self._copy_attr(app_el, "AXWindows")
-                    if wins_ref and self.cf.CFGetTypeID(wins_ref) == self.cf.CFArrayGetTypeID():
-                        for i in range(int(self.cf.CFArrayGetCount(wins_ref))):
-                            w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
-                            if w != win and self._get_str(w, "AXTitle").strip() in ("重命名此对话", "重命名此任务", "Rename this chat", "Rename this task"):
-                                self.cf.CFRetain(w)
-                                containers.append(w)
-                    if wins_ref:
-                        self.cf.CFRelease(wins_ref)
+                aborted_frontmost = False
+                dismissed_in_loop = False
+                try:
+                    while time.monotonic() < dlg_deadline:
+                        dialogs = self._collect_rename_dialogs(app_el, win)
+                        if dialogs and self.is_frontmost(pid):
+                            try:
+                                for d in dialogs:
+                                    if self._dismiss_rename_dialog(d, win):
+                                        dismissed_in_loop = True
+                            finally:
+                                for d in dialogs:
+                                    self.cf.CFRelease(d)
+                            aborted_frontmost = True
+                            break
 
-                    # Also check if inline textfield appeared inside sidebar
-                    if not containers:
-                        containers.append(win)
-                        self.cf.CFRetain(win)
+                        if dialogs:
+                            containers = dialogs
+                            dedicated = True
+                        else:
+                            self.cf.CFRetain(win)
+                            containers = [win]
+                            dedicated = False
 
-                    for c in containers:
                         try:
-                            tf = self._find_element(
-                                c,
-                                lambda el, r: r == "AXTextField" and self._get_str(el, "AXIdentifier") not in ("settings_search_field", "gemini_search_text_field"),
-                                skip_outline=(c == win and len(containers) == 1),
-                                max_depth=14,
-                            )
-                            if tf is not None:
+                            for c in containers:
+                                tf = self._find_element(
+                                    c,
+                                    lambda el, r: r == "AXTextField" and self._get_str(el, "AXIdentifier") not in ("settings_search_field", "gemini_search_text_field"),
+                                    skip_outline=(not dedicated),
+                                    max_depth=14,
+                                )
+                                if tf is None:
+                                    continue
                                 try:
                                     if self.is_frontmost(pid):
-                                        return False, current_title
+                                        dismissed_in_loop = self._dismiss_rename_dialog(c, win, tf)
+                                        aborted_frontmost = True
+                                        break
                                     self.ax.AXUIElementSetAttributeValue(tf, self._attr("AXFocused"), self._k_true)
                                     cf_t = self._cfstr(new_title)
                                     try:
                                         self.ax.AXUIElementSetAttributeValue(tf, self._attr("AXValue"), cf_t)
                                     finally:
                                         self.cf.CFRelease(cf_t)
+
+                                    ok_btn = None
+                                    btn_deadline = time.monotonic() + 0.3
+                                    while True:
+                                        ok_btn = self._find_element(
+                                            c,
+                                            lambda el, r: (
+                                                r == "AXButton"
+                                                and (
+                                                    self._get_str(el, "AXIdentifier").strip() == "action-button-1"
+                                                    or self._get_str(el, "AXTitle").strip() in _RENAME_CONFIRM_LABELS
+                                                    or self._get_str(el, "AXDescription").strip() in _RENAME_CONFIRM_LABELS
+                                                )
+                                            ),
+                                            skip_outline=False,
+                                            max_depth=14,
+                                        )
+                                        if ok_btn is not None or self.is_frontmost(pid) or time.monotonic() >= btn_deadline:
+                                            break
+                                        time.sleep(0.05)
+
+                                    if ok_btn is not None:
+                                        try:
+                                            if self.is_frontmost(pid):
+                                                dismissed_in_loop = self._dismiss_rename_dialog(c, win, tf)
+                                                aborted_frontmost = True
+                                                break
+                                            if self.perform_action(ok_btn, "AXPress") == 0:
+                                                renamed = True
+                                        finally:
+                                            self.cf.CFRelease(ok_btn)
+                                    else:
+                                        dismissed_in_loop = self._dismiss_rename_dialog(c, win, tf)
+                                        if self.is_frontmost(pid):
+                                            aborted_frontmost = True
                                 finally:
                                     self.cf.CFRelease(tf)
-                                ok_btn = self._find_element(
-                                    c,
-                                    lambda el, r: (
-                                        r == "AXButton"
-                                        and (
-                                            self._get_str(el, "AXIdentifier").strip() == "action-button-1"
-                                            or self._get_str(el, "AXTitle").strip() in ("确认", "确定", "保存", "Confirm", "OK", "Save")
-                                            or self._get_str(el, "AXDescription").strip() in ("确认", "确定", "保存", "Confirm", "OK", "Save")
-                                        )
-                                    ),
-                                    skip_outline=False,
-                                    max_depth=14,
-                                )
-                                if ok_btn is not None:
-                                    try:
-                                        if self.is_frontmost(pid):
-                                            return False, current_title
-                                        self.perform_action(ok_btn, "AXPress")
-                                        renamed = True
-                                    finally:
-                                        self.cf.CFRelease(ok_btn)
                                 break
                         finally:
-                            self.cf.CFRelease(c)
-                    if renamed:
-                        break
-                    time.sleep(0.08)
+                            for c in containers:
+                                self.cf.CFRelease(c)
+
+                        if renamed or aborted_frontmost:
+                            break
+                        time.sleep(0.08)
+                finally:
+                    if triggered_rename_dialog:
+                        self._restore_background_after_rename(
+                            pid,
+                            app_el,
+                            win,
+                            prev_front_pid,
+                            was_hidden,
+                            dismiss_open=(not renamed),
+                            already_dismissed=dismissed_in_loop,
+                        )
+
+                if aborted_frontmost:
+                    actual = self.get_window_title(pid) or current_title
+                    return False, actual
 
                 if renamed:
                     wait_end = time.monotonic() + 6.0
@@ -1896,9 +2150,14 @@ class MacOSAXBridge:
         if self.is_frontmost(pid) or self.get_window_title(pid) != actual_title:
             return False, "gemini_in_use", ""
         ok_ren, final_title = self.rename_conversation(pid, actual_title, target_title)
-        if self.is_frontmost(pid) or final_title not in (target_title, actual_title):
-            return False, "gemini_in_use", ""
-        return True, final_title, ("renamed" if ok_ren else "auto_titled")
+        if ok_ren and final_title == target_title:
+            return True, target_title, "renamed"
+        cur_title = self.get_window_title(pid) or ""
+        if cur_title == target_title:
+            return True, target_title, "renamed"
+        if final_title == actual_title and cur_title == actual_title:
+            return True, actual_title, "auto_titled"
+        return False, "gemini_in_use", ""
 
 
 class DiagnosticLogWatcher:
