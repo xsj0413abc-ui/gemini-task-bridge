@@ -105,6 +105,15 @@ On `workspace_not_bookmarked_in_gemini`, ask the user to select that folder once
 - **Workspace files:** Gemini reads the workspace folder as it is on disk right now. Check out the branch you want reviewed before sending.
 - **`captureChannel: ax_capture_stopped`** in a receipt means Gemini's answer was stopped part-way; the message is partial.
 
+### Multi-Agent / Multi-Session Queued Fan-Out
+
+Keep `max_parallel_tasks: 1` for stability; isolate contexts by giving each agent or track its own `pair_id` and letting the daemon serialize execution safely:
+
+1. **Pre-allocate or reuse `pair_id` before fanning out:** `gemini_pair_init` stays `pending` while any task is running in Gemini. Have the coordinator inspect `gemini_pairs` and create or assign one dedicated `pair_id` per worker (or reuse a fixed role pool such as `pool-arch`, `pool-sec`, `pool-perf`) *before* dispatching concurrent workers. If a worker calls `gemini_pair_init` and gets `completed: false`, re-call with the exact same arguments rather than changing the title.
+2. **Submit non-blocking concurrently:** Each worker (or a single fan-out agent) calls `gemini_send` with `wait: false` and a unique `idempotency_key` on its assigned `pair_id`, immediately receiving a durable `taskId` (`status: "queued"`).
+3. **Wait in bounded chunks; never resend:** Loop `gemini_wait(task_id=..., timeout_seconds=180..300, return_on_attention=true)` until `completed: true`. Time spent `queued` does not consume `max_task_minutes` (which starts at dispatch). On `completed: false`, keep polling the same `task_id`; on `needs_attention`, have the user confirm in `Gemini.app` and resume `gemini_wait`. Use `gemini_read(task_id=...)` to re-fetch verified replies.
+4. **Manage the 10-pair-per-scope quota & scopes:** Prefer reusing a small fixed pool of pairs; reclaim finished one-off pairs with `gemini-task-bridge pair remove <pair_id>`. Workers only see pairs in their own MCP `--scope` (plus any explicit `--allow-pairs`).
+
 ---
 
 ## Workflow 3b — Generate or Edit Images (chat mode "Create image")
@@ -167,6 +176,6 @@ Every v2.2 CLI and MCP error returns `error`, `message`, and `fix` (localized vi
 ## Supporting References
 
 - **CLI flags, exit codes, schemas, rename compatibility**: [references/cli-reference.md](references/cli-reference.md)
-- **MCP tools, `--scope`, host configs, `--allow-pairs`, acceptance**: [references/mcp-and-multi-agent.md](references/mcp-and-multi-agent.md)
+- **MCP tools, `--scope`, host configs, `--allow-pairs`, multi-agent fan-out, acceptance**: [references/mcp-and-multi-agent.md](references/mcp-and-multi-agent.md)
 - **macOS `Python.app` TCC, `doctor` stages, Label conflicts, Cutover SOP**: [references/macos-permissions-and-troubleshooting.md](references/macos-permissions-and-troubleshooting.md)
 - **Control queue, crash recovery, 3-phase intake, security invariants**: [references/architecture-and-safety.md](references/architecture-and-safety.md)
