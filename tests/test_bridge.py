@@ -2778,6 +2778,118 @@ class BridgePhase1Tests(unittest.TestCase):
         self.assertTrue(out2["ok"])
         self.assertEqual(out2["message"], big_reply)
 
+    def test_in_progress_card_probe_config_validation(self) -> None:
+        cfg = self.bridge.config()
+        self.assertEqual(cfg["in_progress_card_probe_seconds"], 20.0)
+        cfg["in_progress_card_probe_seconds"] = 0.0
+        self.bridge.save_config(cfg)
+        self.assertEqual(self.bridge.config()["in_progress_card_probe_seconds"], 0.0)
+        for bad in (-1.0, 301.0, True, "20"):
+            cfg["in_progress_card_probe_seconds"] = bad
+            self.bridge.save_config(cfg)
+            with self.assertRaises(tb.BridgeError) as ctx:
+                self.bridge.config()
+            self.assertEqual(str(ctx.exception), "invalid_in_progress_card_probe")
+
+    def test_parallel_in_progress_throttles_background_window_switches(self) -> None:
+        cfg = self.bridge.config()
+        cfg["max_parallel_tasks"] = 3
+        cfg["in_progress_card_probe_seconds"] = 20.0
+        self.bridge.save_config(cfg)
+        for pid, title in (("p1", "Gem-Par-1"), ("p2", "Gem-Par-2"), ("p3", "Gem-Par-3")):
+            with mock.patch("sys.stdout", new=io.StringIO()):
+                tb.cmd_pair(
+                    self.bridge,
+                    argparse.Namespace(
+                        pair_cmd="add", id=pid, adapter="local", t3_thread=None,
+                        gemini_title=title, reply_to=None, label=None, workspace=None,
+                        route="gemini", reply_mode="auto", force=False,
+                    ),
+                )
+            self.ax.add_conv(title)
+
+        self.bridge.submit_task(pair_id="p1", message="Task 1", task_id="par-t1")
+        self.bridge.submit_task(pair_id="p2", message="Task 2", task_id="par-t2")
+        self.bridge.submit_task(pair_id="p3", message="Task 3", task_id="par-t3")
+        self.bridge.scan(recover=False)
+        for title in ("Gem-Par-1", "Gem-Par-2", "Gem-Par-3"):
+            self.ax.conversations[title]["badge"] = "in_progress"
+            self.ax.conversations[title]["busy"] = True
+        self.ax.current_title = "Gem-Par-3"
+
+        opened: list[str] = []
+        orig_open = self.ax.open_conversation
+
+        def spy_open(pid: int, target_title: str, timeout_s: float = 3.0):
+            opened.append(target_title)
+            return orig_open(pid, target_title, timeout_s)
+
+        with mock.patch.object(self.ax, "open_conversation", side_effect=spy_open):
+            # Within the 20s interval, background chats Gem-Par-1 and Gem-Par-2 must NOT be switched into.
+            self.bridge.scan(recover=False)
+            self.bridge.scan(recover=False)
+            self.assertEqual(opened, ["Gem-Par-3", "Gem-Par-3"])
+
+            # Sidebar needs_attention badge on a background chat still triggers immediately without waiting 20s.
+            self.ax.conversations["Gem-Par-1"]["badge"] = "needs_attention"
+            self.bridge.scan(recover=False)
+            self.assertEqual(self.bridge.get_task_status("par-t1")["status"], "needs_attention")
+            self.ax.conversations["Gem-Par-1"]["badge"] = "in_progress"
+            self.bridge.scan(recover=False)
+            self.assertEqual(self.bridge.get_task_status("par-t1")["status"], "in_flight")
+
+            # After >= 20s, at most ONE background chat switch occurs per scan cycle.
+            opened.clear()
+            self.ax.current_title = "Gem-Par-3"
+            past = time.monotonic() - 25.0
+            for tid in ("par-t1", "par-t2", "par-t3"):
+                self.bridge._in_progress_card_probe_mono[tid] = past
+            self.bridge.scan(recover=False)
+            bg_switches = [t for t in opened if t != "Gem-Par-3"]
+            self.assertEqual(len(bg_switches), 1)
+
+            # Next scan picks up the remaining overdue background chat and catches a hidden confirmation_card.
+            opened.clear()
+            self.ax.current_title = "Gem-Par-3"
+            self.ax.confirmation_card = "ActionCardRemyConfirmationCard"
+            self.bridge.scan(recover=False)
+            bg_switches_next = [t for t in opened if t != "Gem-Par-3"]
+            self.assertEqual(len(bg_switches_next), 1)
+            self.assertEqual(self.bridge.get_task_status("par-t2")["status"], "needs_attention")
+
+
+    def test_install_agent_waits_for_bootout_and_retries_bootstrap(self) -> None:
+        plist_dir = self.root / "LaunchAgents"
+        plist_dir.mkdir(parents=True, exist_ok=True)
+        plist_path = plist_dir / "io.gemini-task-bridge.test.plist"
+        agent_states = iter([
+            {"loaded": True, "pid": 111},
+            {"loaded": True, "pid": 111},
+            {"loaded": False},
+            {"loaded": True, "pid": 222},
+        ])
+        calls: list[list[str]] = []
+        bootstrap_rcs = iter([5, 0])
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            rc = next(bootstrap_rcs) if cmd[1] == "bootstrap" else 0
+            return mock.Mock(returncode=rc, stdout=b"", stderr=b"")
+
+        with mock.patch.object(tb, "_validated_label", return_value=("io.gemini-task-bridge.test", plist_path)), \
+                mock.patch.object(tb, "_find_launchagents_for_root", return_value=[]), \
+                mock.patch.object(tb, "resolve_launchagent_python", return_value="/usr/bin/python3"), \
+                mock.patch.object(tb, "agent_info", side_effect=lambda _lbl: next(agent_states)), \
+                mock.patch.object(tb.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(tb.time, "sleep", return_value=None), \
+                mock.patch("sys.stdout", new=io.StringIO()) as out:
+            rc = tb.install_agent(self.bridge)
+        self.assertEqual(rc, 0)
+        self.assertEqual([c[1] for c in calls], ["bootout", "bootstrap", "bootstrap"])
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["agent"]["pid"], 222)
+
+
 
 if __name__ == "__main__":
     unittest.main()

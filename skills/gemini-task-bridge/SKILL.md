@@ -142,13 +142,13 @@ Every v2.2 CLI and MCP error returns `error`, `message`, and `fix` (localized vi
 
 | Error Code / Status | Meaning | Required Action |
 | --- | --- | --- |
-| `needs_attention` (exit `3`) | `Gemini.app` shows a confirmation card | Ask user to confirm in `Gemini.app`, then resume `gemini_wait`/`task wait` with the same `taskId`. **Do not resend.** |
+| `needs_attention` (exit `3`) | `Gemini.app` shows a confirmation card | Ask user to confirm in `Gemini.app`, then resume `gemini_wait`/`task wait` with the same `taskId`. **Do not resend.** For `>100,000`-file backup popups on large repos, configure `Gemini.app` → Settings → Tasks (see troubleshooting reference). |
 | `ax_not_trusted` | Daemon lacks Accessibility trust | Enable resolved `Python.app` in System Settings → Accessibility, then `service restart` + `doctor`. |
 | `gemini_not_running` | `Gemini.app` is closed | Ask user to open `Gemini.app` and re-check `doctor`. |
 | `blockedReason: gemini_not_responding` | `Gemini.app` is running but its window is frozen; the queue is on hold | With the user's OK run `pkill -x Gemini; sleep 2; open -a Gemini`. Queued tasks continue; do not resend. |
 | `gemini_response_stopped` | Gemini's answer was stopped before any text appeared | Make sure nobody pressed Stop or changed the model in that chat, then resend. |
 | `max_task_wait_exceeded` | Task ran past its wait limit | Use `partialMessage` if present; resend smaller or with a larger `max_task_minutes`. |
-| `screen_locked` | Mac display is locked | Wait for unlock; queues resume automatically. |
+| `screen_locked` | Mac display is locked | Wait for unlock; queues resume automatically. Enable "Keep this Mac awake to run tasks" in `Gemini.app` → Settings → Tasks for unattended runs. |
 | `control_plane_unavailable` | Daemon stopped/stale or pre-v2.2 | Run `doctor` and follow `next`. |
 | `control_request_timeout` (exit `3`) | Control op still running | Re-call `gemini_pair_init` with same params or run `pair request <requestId> --wait 60 --json`. |
 | `control_request_unconfirmed` | Daemon crashed mid-create | Check `Gemini.app` sidebar; bind with `pair add` if present, else retry with a new key. |

@@ -218,6 +218,7 @@ All CLI errors return structured JSON preserving the machine-readable `error` co
   "schemaVersion": 2,
   "global_mode": "hybrid",
   "poll_interval_seconds": 2.0,
+  "in_progress_card_probe_seconds": 20.0,
   "notifications": true,
   "ax_capture_grace_seconds": 6.0,
   "max_task_wait_seconds": 1800,
@@ -231,6 +232,7 @@ All CLI errors return structured JSON preserving the machine-readable `error` co
 
 - `max_task_wait_seconds`: default time limit per task. A single task can override it with `send --max-task-minutes N` or MCP `max_task_minutes` (1–1440).
 - `max_parallel_tasks` (2.2.2+, 1–10, default 1): how many tasks may be in Gemini at once across all pairs. Keep 1: switching chats while another chat is generating froze Gemini.app 1.147.
+- `in_progress_card_probe_seconds` (0–300, default 20.0): when multiple tasks are `in_flight` concurrently (`max_parallel_tasks > 1`), how often to switch into a non-active `in_progress` chat to check for hidden in-window confirmation cards (at most one background chat switch per scan cycle). Sidebar badges (`needs_attention` or completion) are still checked every `poll_interval_seconds` without switching chats. Set `0` to probe every scan.
 
 ### `pairs.json` (v2, with optional v2.2 provenance fields)
 

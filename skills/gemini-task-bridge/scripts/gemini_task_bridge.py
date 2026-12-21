@@ -475,6 +475,7 @@ def default_config() -> dict[str, Any]:
         "schemaVersion": 2,
         "global_mode": "hybrid",
         "poll_interval_seconds": 2.0,
+        "in_progress_card_probe_seconds": 20.0,
         "notifications": True,
         "ax_capture_grace_seconds": 6.0,
         "max_task_wait_seconds": 1800,
@@ -947,6 +948,7 @@ class Bridge:
         self._ax_missing_notified = False
         self._locked_notified = False
         self._dispatch_cooldown: dict[str, tuple[float, int, str]] = {}
+        self._in_progress_card_probe_mono: dict[str, float] = {}
         self._unresponsive_since: float | None = None
         self._unresponsive_notified = False
 
@@ -1070,6 +1072,10 @@ class Bridge:
         if isinstance(poll, bool) or not isinstance(poll, (int, float)) or not math.isfinite(poll) or not 0.2 <= poll <= 300:
             raise BridgeError("invalid_poll_interval")
         c["poll_interval_seconds"] = float(poll)
+        card_probe = c.get("in_progress_card_probe_seconds", 20.0)
+        if isinstance(card_probe, bool) or not isinstance(card_probe, (int, float)) or not math.isfinite(card_probe) or not 0.0 <= card_probe <= 300:
+            raise BridgeError("invalid_in_progress_card_probe")
+        c["in_progress_card_probe_seconds"] = float(card_probe)
         grace = c.get("ax_capture_grace_seconds", 6.0)
         if isinstance(grace, bool) or not isinstance(grace, (int, float)) or not math.isfinite(grace) or not 0.2 <= grace <= 120:
             raise BridgeError("invalid_ax_capture_grace")
@@ -2727,6 +2733,12 @@ class Bridge:
             for c in conv_info.get("conversations", [])
             if isinstance(c, dict) and isinstance(c.get("title"), str)
         }
+        current_title = conv_info.get("currentTitle")
+        active_tids = {t["taskId"] for _, t in still_active}
+        for stale_tid in [k for k in self._in_progress_card_probe_mono if k not in active_tids]:
+            self._in_progress_card_probe_mono.pop(stale_tid, None)
+        probe_interval = float(cfg.get("in_progress_card_probe_seconds", 20.0))
+        switched_in_progress_this_scan = False
 
         for path, task in still_active:
             if self.stop:
@@ -2775,11 +2787,34 @@ class Bridge:
                 continue
 
             # When already in_attention (regardless of badge/reply_mode), verify via window poll before clearing.
-            # Also check window when badge == "in_progress" so in-window confirmation_card always takes precedence over in_progress.
+            # When badge == "in_progress", single-task runs and the currently open chat poll immediately;
+            # concurrent background chats throttle window switches to in_progress_card_probe_seconds (at most 1 switch/scan).
             if in_attention or badge == "in_progress":
+                is_background_concurrent = (
+                    not in_attention
+                    and len(still_active) > 1
+                    and probe_interval > 0.0
+                    and current_title != gem_title
+                )
+                if is_background_concurrent:
+                    last_probe = self._in_progress_card_probe_mono.get(tid)
+                    if last_probe is None:
+                        last_probe = float(d_rec.get("dispatchedMono") or now_mono)
+                        self._in_progress_card_probe_mono[tid] = last_probe
+                    if switched_in_progress_this_scan or (now_mono - last_probe) < probe_interval:
+                        if d_rec.get("idleSinceMono") is not None or d_rec.get("stableCount"):
+                            with self.ledger_tx() as ld:
+                                ld["dispatches"].setdefault(tid, {}).update(
+                                    status="in_flight", idleSinceMono=None, stableSinceMono=None, stableCount=0, updatedAt=now_iso()
+                                )
+                        continue
+                    switched_in_progress_this_scan = True
                 with file_lock(self.root / ".gemini_ui.lock"):
                     ok_open, open_reason = drv.open_conversation(pid, gem_title)
                     poll = drv.poll_conversation(pid) if ok_open else {}
+                if ok_open:
+                    current_title = poll.get("window_title") or gem_title
+                    self._in_progress_card_probe_mono[tid] = now_mono
                 if not ok_open or poll.get("window_title") != gem_title:
                     # Unreliable observation must NEVER clear needs_attention
                     continue
@@ -4594,13 +4629,23 @@ def install_agent(bridge: Bridge) -> int:
     }
     if agent_info(label)["loaded"]:
         subprocess.run(["/bin/launchctl", "bootout", f"gui/{os.getuid()}/{label}"], capture_output=True, timeout=15)
+        deadline = time.monotonic() + 5.0
+        while agent_info(label)["loaded"] and time.monotonic() < deadline:
+            time.sleep(0.2)
     fd = os.open(str(plist_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as stream:
         stream.write(plistlib.dumps(data))
         stream.flush()
         os.fsync(stream.fileno())
-    p = subprocess.run(["/bin/launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist_path)], capture_output=True, timeout=15)
-    if p.returncode != 0:
+    boot_rc = 1
+    for attempt in range(3):
+        p = subprocess.run(["/bin/launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist_path)], capture_output=True, timeout=15)
+        boot_rc = p.returncode
+        if boot_rc == 0:
+            break
+        if attempt < 2:
+            time.sleep(0.5)
+    if boot_rc != 0:
         raise BridgeError("launchagent_bootstrap_failed")
     print(json.dumps({"installed": str(plist_path), "label": label, "pythonExecutable": py_exec, "agent": agent_info(label)}, ensure_ascii=False))
     return 0

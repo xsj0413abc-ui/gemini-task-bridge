@@ -88,9 +88,11 @@ npx skills add xsj0413abc-ui/gemini-task-bridge
   - 通过 `--scope <name>` 隔离不同宿主的配对与任务；工具参数同时兼容蛇形与驼峰（`pair_id`/`pairId`、`task_id`/`taskId`、`idempotency_key`/`idempotencyKey`）；默认 `--adapter-filter local`，不碰线上 T3 配对。
 - **崩溃恢复与前台保护**：
   - 三段式隐形暂存 + `atomic_rename_excl`（`st_nlink == 1`）、Pre-AX `dispatching` 过渡态与 Step C 锁内复验，通过 `AXValue`/`AXPress` 静默投递，不占剪贴板也不抢前台焦点。
-- **中英文双语 `needs_attention` 检测与 TCC 防呆**：
+- **中英文双语 `needs_attention` 检测、并发低频切窗节流与 TCC 防呆**：
   - 同时识别英文 `Needs attention` 与中文 `需要注意` 徽标及确认卡片，暂停等待人工确认而不越权自动点击。
-  - 绑定单硬链接 `Python.app` 防止 macOS `tccd` 误归因到 `/usr/bin/git`；安装服务时自动拦截指向同一数据目录的冲突 LaunchAgent。
+  - 支持在 `bridge_config.json` 中启用多会话并发（`max_parallel_tasks: 2–4`，热加载生效），并默认通过 `in_progress_card_probe_seconds`（20 秒）将并发后台会话的卡片核查节流为每轮最多切换 1 次，避免界面高频闪切，同时保持侧栏完成与确认徽标秒级响应。
+  - 大型代码仓（含 `node_modules` / `.venv`）建议在 `Gemini.app` → **任务设置** 中关闭「备份失败时发出提醒」，并开启「使用按需文件备份」「允许 Gemini 搜索文件和文件夹名称」「让此 Mac 保持唤醒状态以运行任务」（详见 [macos-permissions-and-troubleshooting.md](skills/gemini-task-bridge/references/macos-permissions-and-troubleshooting.md)）。
+  - 绑定单硬链接 `Python.app` 防止 macOS `tccd` 误归因到 `/usr/bin/git`；安装服务时自动拦截指向同一数据目录的冲突 LaunchAgent，并在重装升级时等待旧服务卸载完成并自动重试启动。
 
 ---
 

@@ -151,6 +151,20 @@ All v2.2 CLI and MCP errors return `{"ok": false, "error": "<code>", "message": 
 - `Gemini.app` is displaying an inline confirmation/elicitation card (`ActionCardRemyConfirmationCard`, `ActionCardRemyElicitationCard`, `AgentWaitingForInputRow`, etc.) or `Needs attention` / `需要注意` sidebar badge.
 - Ask the user to review and approve/reject inside `Gemini.app`, then resume waiting with `task wait <taskId>` / `gemini_wait`. Do **not** resend.
 
+### Recommended `Gemini.app` Task Settings & `>100,000`-File Backup Limit
+Repositories with `node_modules` or `.venv` frequently trigger `Backup can't be completed ("..." is over the 100,000-file backup limit)` confirmation cards on every new task. Note that this is a **file-count limit, not a disk-space limit**—moving an active Git repository to Google Drive / iCloud / cloud storage will **not** bypass it and risks Git lock corruption and slow scans.
+
+Recommended toggles in **`Gemini.app` → Settings → Tasks (任务设置)**:
+1. **Alert when backup fails (备份失败时发出提醒)**: **OFF** — stops repetitive backup-limit approval popups on large repos.
+2. **Use on-demand file backup (使用按需文件备份)**: **ON** — backs up only modified files instead of snapshotting the whole directory.
+3. **Allow Gemini to search file and folder names (允许 Gemini 搜索文件和文件夹名称)**: **ON** — prevents extra search approval prompts.
+4. **Keep this Mac awake to run tasks (让此 Mac 保持唤醒状态以运行任务)**: **ON** — prevents idle macOS screen lock (`screenLocked: true`) from pausing queued background tasks during unattended multi-session runs.
+
+If you still want strict workspace isolation without `node_modules` / `.venv`, mount a lightweight local `git worktree` (~2,000 source files) instead of relocating the primary repo to cloud storage.
+
+### `launchagent_bootstrap_failed`
+- Can occur during an in-place upgrade if `launchctl bootout` had not finished tearing down the previous daemon before `bootstrap` ran. `service install` now waits for unload and retries `bootstrap` automatically; if it still fails on an older installed copy, run `launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/io.gemini-task-bridge.daemon.plist` and re-check `gemini-task-bridge doctor --json`.
+
 ### `unknown_timeout`, `dispatch_submit_outcome_unknown`, or files in `failed/`
 - Triggered when external `t3 thread send` timed out/exited non-zero, a `direct_t3` caller crashed, or an AX submit outcome was unconfirmed/uncertain and no `[[T3_BRIDGE_START:<taskId>]]` sentinel or receipt appeared.
 - Inspect `gemini-task-bridge task status <taskId> --json`, `<root>/logs/bridge.log`, and the paired conversation before deciding whether to re-dispatch with a fresh `taskId`.

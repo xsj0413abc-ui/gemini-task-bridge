@@ -88,8 +88,10 @@ Start a new session in your AI host. Ask your AI to create a uniquely named test
   - `--scope <name>` isolates pairs and tasks per host; accepts both snake_case and camelCase IDs (`pair_id`/`pairId`, `task_id`/`taskId`, `idempotency_key`/`idempotencyKey`); defaults to `--adapter-filter local` so T3 production pairs stay untouched.
 - **Crash-Safe Queues & Zero Focus Hijacking**:
   - 3-phase hidden staging + `atomic_rename_excl` (`st_nlink == 1`), pre-AX `dispatching` intent with Step C re-lock verification, and silent `AXValue`/`AXPress` injection without stealing clipboard or focus.
-- **Bilingual `needs_attention` Detection & TCC Hardening**:
+- **Bilingual `needs_attention` Detection, Throttled Parallel Slots & TCC Hardening**:
   - Detects English and Simplified Chinese `Needs attention` / `需要注意` badges and confirmation cards without auto-approving.
+  - Supports parallel multi-session dispatch (`max_parallel_tasks: 2–4` in `bridge_config.json`) with `in_progress_card_probe_seconds` (default `20s`) throttling background chat switches to at most 1 per scan cycle while keeping sidebar completion/attention detection instant.
+  - Recommended `Gemini.app` → **Settings → Tasks** toggles for large repos (`node_modules` / `.venv`): disable **Alert when backup fails**, enable **Use on-demand file backup**, **Allow Gemini to search file and folder names**, and **Keep this Mac awake to run tasks** (see [macos-permissions-and-troubleshooting.md](skills/gemini-task-bridge/references/macos-permissions-and-troubleshooting.md)).
   - Binds LaunchAgent to a single-hardlink `Python.app` binary to prevent macOS `tccd` misattribution to `/usr/bin/git`, and guards against conflicting LaunchAgents targeting the same data root.
 
 ---
